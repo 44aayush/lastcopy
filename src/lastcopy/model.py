@@ -796,6 +796,7 @@ def merge_snapshots(snapshots: list[Snapshot]) -> Snapshot:
     warnings: list[str] = []
     regions: list[str] = []
     seen_regions: set[str] = set()
+    max_dt = max(s.collected_at for s in snapshots)
     for snap in snapshots:
         if snap.schema_version != 1:
             raise SnapshotError(f"merge_snapshots: unsupported schema_version {snap.schema_version!r}")
@@ -816,7 +817,9 @@ def merge_snapshots(snapshots: list[Snapshot]) -> Snapshot:
                     locked=v.locked,
                     lock_date=(
                         None
-                        if (v.locked and v.lock_date is not None and v.lock_date > snap.collected_at)
+                        if v.locked
+                        and v.lock_date is not None
+                        and snap.collected_at < v.lock_date <= max_dt
                         else v.lock_date
                     ),
                     min_retention_days=v.min_retention_days,
@@ -839,7 +842,6 @@ def merge_snapshots(snapshots: list[Snapshot]) -> Snapshot:
                 )
             )
     min_dt = min(s.collected_at for s in snapshots)
-    max_dt = max(s.collected_at for s in snapshots)
     if len(snapshots) > 1 and (max_dt - min_dt) > timedelta(hours=24):
         diff = max_dt - min_dt
         hours = int(diff.total_seconds() // 3600)

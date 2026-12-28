@@ -91,7 +91,7 @@ def _store_region(store: Store, snap: Snapshot) -> str:
             return store.region
         if len(snap.regions) == 1:
             return snap.regions[0]
-        return "<REGION>"
+        return _UNKNOWN_REGION
     return _arn_region(store.arn) or "us-east-1"
 
 
@@ -234,6 +234,10 @@ def _apply_new_backup_vault(
     )
 
 
+# A lock that becomes permanent later than this is no reason to hold off on a new vault.
+_MAX_LOCK_WAIT = timedelta(days=7)
+_UNKNOWN_REGION = "<REGION>"
+
 _SCP_DENY_DOC: dict[str, Any] = {
     "Version": "2012-10-17",
     "Statement": [
@@ -338,6 +342,37 @@ def _build_candidates(
             # part of both the id, which keys the score cache, and the command.
             region = vault.arn.split(":")[3]
             q_reg = shlex.quote(region)
+            pending = vault.locked and vault.lock_date is not None
+            if pending and vault.lock_date - snap.collected_at > _MAX_LOCK_WAIT:
+                continue
+            if pending:
+                day = f"{vault.lock_date.day} {vault.lock_date:%b %Y}"
+                candidates.append(
+                    _Candidate(
+                        priority=0,
+                        fix_id=f"await-lock:{acct.account_id}:{region}:{vault.name}",
+                        cache_tag="",
+                        title=f"Wait for the lock on backup vault {vault.name} in {region} ({day})",
+                        why=(
+                            "This vault already has a compliance lock, still in its grace period. "
+                            f"It becomes permanent on {day}. There is nothing to run."
+                        ),
+                        commands=(),
+                        caution=(
+                            "Until then an attacker with enough access can still remove the lock. "
+                            "Do not set the lock again: that restarts the grace period. Collect a "
+                            "new snapshot after that date to confirm."
+                        ),
+                        affects_reach=False,
+                        affected_stores=frozenset(rp_store_arns),
+                        apply_fn=lambda s, aid=acct.account_id, varn=vault.arn: _apply_lock_vault(
+                            s, aid, varn
+                        ),
+                    )
+                )
+                continue
+            min_ret = vault.min_retention_days
+            keep_min = f"--min-retention-days {min_ret} " if min_ret is not None else ""
             no_expiry = [rp.arn for rp in vault.recovery_points if rp.delete_at is None]
             vault_caution = (
                 "After the 3-day grace period, compliance lock cannot be undone: existing and "
@@ -346,6 +381,13 @@ def _build_candidates(
                 "The lock also applies to recovery points not shown in this snapshot; try this on "
                 "a test vault first."
             )
+            if vault.locked:
+                vault_caution += (
+                    " The command replaces the lock settings this vault has now"
+                    + (f" and keeps its minimum retention of {min_ret} days" if keep_min else "")
+                    + ". The snapshot does not record a maximum retention: if the vault has one, "
+                    "add --max-retention-days with the same value."
+                )
             if no_expiry:
                 shown = no_expiry[:3]
                 extra = len(no_expiry) - 3
@@ -371,7 +413,7 @@ def _build_candidates(
                         (
                             "aws backup put-backup-vault-lock-configuration "
                             f"--region {q_reg} --backup-vault-name {q_vault} "
-                            "--changeable-for-days 3"
+                            f"{keep_min}--changeable-for-days 3"
                         ),
                     ),
                     caution=vault_caution,
@@ -448,13 +490,15 @@ def _build_candidates(
                     why=(
                         "Even immutable backups become unreadable if their customer-managed "
                         "KMS key is deleted; a Deny-only SCP blocks key deletion across IAM "
-                        "users, roles, and member account root users."
+                        "users, roles, and member account root users. It also blocks leaving "
+                        "the organisation, which would lift the policy."
                     ),
                     commands=(create_scp_cmd, *attach_cmds),
                     caution=(
                         "Run this from the management account with SCPs enabled. An SCP does "
                         "not bind the management account, though it does bind member account "
-                        "root users. Verify no key-decommissioning automation relies on these "
+                        "root users. While it is attached, the accounts cannot leave the "
+                        "organisation. Verify no key-decommissioning automation relies on these "
                         "actions and test on a non-production account first."
                     ),
                     affects_reach=True,
@@ -465,16 +509,19 @@ def _build_candidates(
 
     # 3. One shared compliance-locked vault per (account, region) covering all stores that improve.
     for acct in snap.accounts:
-        stores_by_region: dict[str, list[Store]] = {}
+        # Buckets whose region is unknown may be in different regions, so each gets its own vault.
+        stores_by_region: dict[tuple[str, str], list[Store]] = {}
         for store in acct.stores:
             sr = current_by_arn.get(store.arn)
             if sr is None or sr.verdict == "survives":
                 continue
             reg = _store_region(store, snap)
-            stores_by_region.setdefault(reg, []).append(store)
+            alone = store.arn if reg == _UNKNOWN_REGION else ""
+            stores_by_region.setdefault((reg, alone), []).append(store)
 
-        for region in sorted(stores_by_region):
-            group_stores = stores_by_region[region]
+        for (region, alone), group_stores in sorted(
+            stores_by_region.items(), key=lambda item: item[0]
+        ):
             vault_name = _unique_vault_name(acct, region)
             group_arn_set = frozenset(s.arn for s in group_stores)
             vf_key = (acct.account_id, region, group_arn_set, vault_name)
@@ -596,15 +643,20 @@ def _build_candidates(
             )
             if has_s3:
                 caution += " and AWSBackupServiceRolePolicyForS3Backup."
-                if region == "<REGION>":
+                if region == _UNKNOWN_REGION:
                     caution += (
-                        " Replace <REGION> with each bucket's own region before running "
+                        " Replace <REGION> with the bucket's own region before running "
                         "these commands."
                     )
                 else:
                     caution += (
                         " A bucket's backup vault must be in the bucket's own region "
                         "(S3 ARNs carry no region, so verify each bucket's region first)."
+                    )
+                if any("put-bucket-versioning" in c for c in cmds):
+                    caution += (
+                        " Versioning keeps old versions of changed and deleted objects, and "
+                        "they are billed: add a lifecycle rule that expires them."
                     )
             else:
                 caution += "."
@@ -616,7 +668,7 @@ def _build_candidates(
             candidates.append(
                 _Candidate(
                     priority=2,
-                    fix_id=f"backup-vault:{acct.account_id}:{region}",
+                    fix_id=f"backup-vault:{acct.account_id}:{region}" + (f":{alone}" if alone else ""),
                     cache_tag=f"{vault_name}:{len(covered_arns)}",
                     title=title,
                     why=(

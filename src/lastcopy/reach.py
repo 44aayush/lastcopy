@@ -331,6 +331,9 @@ def _combine_steps(steps_x: tuple[str, ...], steps_y: tuple[str, ...], final: st
     return steps_x + steps_y[shared:] + (final,)
 
 
+_Settled = dict[tuple[str, bool, bool, bool], tuple[Access, tuple[str, ...]]]
+
+
 def _merge_lift_steps(lift_steps: tuple[str, ...], path_steps: tuple[str, ...]) -> tuple[str, ...]:
     seen = set(lift_steps)
     return lift_steps + tuple(s for s in path_steps if s not in seen)
@@ -1703,170 +1706,86 @@ def compute_reach(
 
     for start in graph.start_principals:
         fh_map: dict[tuple[str, bool, bool, bool, bool], tuple[Access, tuple[str, ...]]] = {}
-        best_lift_states: dict[frozenset[str], tuple[Access, tuple[str, ...]]] = {
-            ignore_scps_accounts: (Access.YES, ())
-        }
-        explored_states: set[frozenset[str]] = set()
-        lseq = 0
-        lift_heap: list[tuple[int, int, int, frozenset[str], tuple[str, ...]]] = [
-            (-int(Access.YES), 0, lseq, ignore_scps_accounts, ())
-        ]
+        lifted = ignore_scps_accounts
+        lift_steps: dict[str, tuple[str, ...]] = {}
 
-        while lift_heap:
-            neg_lacc, _, _, cur_lifted, cur_lift_steps = heapq.heappop(lift_heap)
-            if cur_lifted in explored_states:
-                continue
-            explored_states.add(cur_lifted)
-            cur_lift_acc = Access(-neg_lacc)
+        def _with_lifts(node_p: Principal, node_steps: tuple[str, ...]) -> tuple[str, ...]:
+            """Prefix the lifts of every account this path touches, and no others."""
+            if not lift_steps:
+                return node_steps
+            touched = " ".join(node_steps)
+            needed: tuple[str, ...] = ()
+            for acct_id, acct_steps in lift_steps.items():
+                if acct_id in (start.account_id, node_p.account_id) or acct_id in touched:
+                    needed = _merge_lift_steps(needed, acct_steps)
+            return _merge_lift_steps(needed, node_steps)
 
-            settled = _run_dijkstra(graph, start, cur_lifted)
-            for (node_arn, node_e, node_d, node_b), (node_acc, node_steps) in settled.items():
-                node_p = graph.by_arn[node_arn]
-                node_ignore = node_p.account_id in cur_lifted
-                final_acc = min(cur_lift_acc, node_acc)
-                merged_steps = (
-                    _merge_lift_steps(cur_lift_steps, node_steps)
-                    if cur_lift_steps
-                    else node_steps
-                )
-                fkey = (node_arn, node_e, node_d, node_b, node_ignore)
-                prev_fh = fh_map.get(fkey)
-                if prev_fh is None or (int(final_acc), -len(merged_steps)) > (
-                    int(prev_fh[0]),
-                    -len(prev_fh[1]),
-                ):
-                    fh_map[fkey] = (final_acc, merged_steps)
+        # Lifting an SCP never reduces reach, so one growing set of lifted accounts is enough:
+        # first everything that can surely be lifted, then everything that might be.
+        # Trying combinations instead would double the work with each member account.
+        settled: _Settled = {}
+        for level in (Access.YES, Access.MAYBE):
+            fresh = level == Access.YES
+            while True:
+                if fresh:
+                    settled = _run_dijkstra(graph, start, lifted)
+                    for (node_arn, node_e, node_d, node_b), (node_acc, node_steps) in settled.items():
+                        node_p = graph.by_arn[node_arn]
+                        final_acc = min(level, node_acc)
+                        merged_steps = _with_lifts(node_p, node_steps)
+                        fkey = (node_arn, node_e, node_d, node_b, node_p.account_id in lifted)
+                        prev_fh = fh_map.get(fkey)
+                        if prev_fh is None or (int(final_acc), -len(merged_steps)) > (
+                            int(prev_fh[0]),
+                            -len(prev_fh[1]),
+                        ):
+                            fh_map[fkey] = (final_acc, merged_steps)
 
-            lifted_from_mgmt: dict[str, Access] = {}
-            if org_members_by_mgmt:
-                best_lift_by_mgmt: dict[str, tuple[Access, tuple[str, ...]]] = {}
+                if member_scps_accts <= lifted:
+                    break
+                found: dict[str, tuple[str, ...]] = {}
                 for (node_arn, node_e, node_d, node_b), (node_acc, node_steps) in settled.items():
-                    node_p = graph.by_arn[node_arn]
-                    mgmt_id = node_p.account_id
-                    members = org_members_by_mgmt.get(mgmt_id)
-                    if not members or not (members - cur_lifted):
+                    if node_acc < level:
                         continue
-                    if not graph._could_id(
-                        node_p, "organizations:DetachPolicy", node_e
-                    ) and not graph._could_id(node_p, "organizations:UpdatePolicy", node_e):
-                        continue
-                    org_res = Resource(
-                        arn=f"arn:aws:organizations::{mgmt_id}:*",
-                        account_id=mgmt_id,
-                        policy=None,
-                        kind="other",
-                        any_resource=True,
-                    )
-                    mgmt_ign = mgmt_id in cur_lifted
-                    d_acc = evaluator.access(
-                        node_p,
-                        "organizations:DetachPolicy",
-                        org_res,
-                        elevated=node_e,
-                        ignore_scps=mgmt_ign,
-                        denies_removed=node_d,
-                        boundary_removed=node_b,
-                    )
-                    u_acc = evaluator.access(
-                        node_p,
-                        "organizations:UpdatePolicy",
-                        org_res,
-                        elevated=node_e,
-                        ignore_scps=mgmt_ign,
-                        denies_removed=node_d,
-                        boundary_removed=node_b,
-                    )
-                    if d_acc >= u_acc:
-                        lift_act = "organizations:DetachPolicy"
-                        perm_acc = d_acc
-                    else:
-                        lift_act = "organizations:UpdatePolicy"
-                        perm_acc = u_acc
-                    lift_acc = min(cur_lift_acc, node_acc, perm_acc)
-                    if lift_acc == Access.NO:
-                        continue
-                    step = f"{graph._label(node_p)} lifts SCPs in org {mgmt_id} via {lift_act}"
-                    new_steps = _merge_lift_steps(
-                        cur_lift_steps,
-                        node_steps + (step,),
-                    )
-                    prev_lift = best_lift_by_mgmt.get(mgmt_id)
-                    if prev_lift is None or (int(lift_acc), -len(new_steps)) > (
-                        int(prev_lift[0]),
-                        -len(prev_lift[1]),
-                    ):
-                        best_lift_by_mgmt[mgmt_id] = (lift_acc, new_steps)
-
-                for mgmt_id, (lift_acc, next_steps) in best_lift_by_mgmt.items():
-                    members = org_members_by_mgmt[mgmt_id]
-                    for m_id in members:
-                        if lift_acc > lifted_from_mgmt.get(m_id, Access.NO):
-                            lifted_from_mgmt[m_id] = lift_acc
-                    next_lifted = cur_lifted | frozenset(members)
-                    prev_st = best_lift_states.get(next_lifted)
-                    if prev_st is None or (int(lift_acc), -len(next_steps)) > (
-                        int(prev_st[0]),
-                        -len(prev_st[1]),
-                    ):
-                        best_lift_states[next_lifted] = (lift_acc, next_steps)
-                        lseq += 1
-                        heapq.heappush(
-                            lift_heap,
-                            (-int(lift_acc), len(next_steps), lseq, next_lifted, next_steps),
-                        )
-
-            remaining_members = member_scps_accts - cur_lifted
-            if remaining_members:
-                best_leave_by_acct: dict[str, tuple[Access, tuple[str, ...]]] = {}
-                for (node_arn, node_e, node_d, node_b), (node_acc, node_steps) in settled.items():
                     node_p = graph.by_arn[node_arn]
                     acct_id = node_p.account_id
-                    if acct_id not in remaining_members:
-                        continue
-                    if lifted_from_mgmt.get(acct_id, Access.NO) == Access.YES:
-                        continue
-                    if not graph._could_id(node_p, "organizations:LeaveOrganization", node_e):
-                        continue
-                    leave_res = Resource(
-                        arn=f"arn:aws:organizations::{acct_id}:*",
-                        account_id=acct_id,
-                        policy=None,
-                        kind="other",
-                        any_resource=True,
-                    )
-                    perm_acc = evaluator.access(
-                        node_p,
-                        "organizations:LeaveOrganization",
-                        leave_res,
-                        elevated=node_e,
-                        denies_removed=node_d,
-                        boundary_removed=node_b,
-                    )
-                    leave_acc = min(cur_lift_acc, node_acc, perm_acc, Access.MAYBE)
-                    if leave_acc == Access.NO:
-                        continue
-                    step = f"{graph._label(node_p)} lifts SCPs in {acct_id} via organizations:LeaveOrganization"
-                    new_steps = _merge_lift_steps(
-                        cur_lift_steps,
-                        node_steps + (step,),
-                    )
-                    prev_leave = best_leave_by_acct.get(acct_id)
-                    if prev_leave is None or -len(new_steps) > -len(prev_leave[1]):
-                        best_leave_by_acct[acct_id] = (leave_acc, new_steps)
-
-                for acct_id, (leave_acc, next_steps) in best_leave_by_acct.items():
-                    next_lifted = cur_lifted | frozenset({acct_id})
-                    prev_st = best_lift_states.get(next_lifted)
-                    if prev_st is None or (int(leave_acc), -len(next_steps)) > (
-                        int(prev_st[0]),
-                        -len(prev_st[1]),
-                    ):
-                        best_lift_states[next_lifted] = (leave_acc, next_steps)
-                        lseq += 1
-                        heapq.heappush(
-                            lift_heap,
-                            (-int(leave_acc), len(next_steps), lseq, next_lifted, next_steps),
+                    options: list[tuple[str, set[str], str]] = []
+                    members = org_members_by_mgmt.get(acct_id, set()) - lifted
+                    if members:
+                        for act in ("organizations:DetachPolicy", "organizations:UpdatePolicy"):
+                            options.append((act, members, f"org {acct_id}"))
+                    if level == Access.MAYBE and acct_id in member_scps_accts - lifted:
+                        options.append(("organizations:LeaveOrganization", {acct_id}, acct_id))
+                    for act, targets, where in options:
+                        if not graph._could_id(node_p, act, node_e):
+                            continue
+                        perm_acc = evaluator.access(
+                            node_p,
+                            act,
+                            Resource(
+                                arn=f"arn:aws:organizations::{acct_id}:*",
+                                account_id=acct_id,
+                                policy=None,
+                                kind="other",
+                                any_resource=True,
+                            ),
+                            elevated=node_e,
+                            ignore_scps=acct_id in lifted,
+                            denies_removed=node_d,
+                            boundary_removed=node_b,
                         )
+                        if perm_acc < level:
+                            continue
+                        step = f"{graph._label(node_p)} lifts SCPs in {where} via {act}"
+                        new_steps = _with_lifts(node_p, node_steps) + (step,)
+                        for target in sorted(targets):
+                            if target not in found or len(new_steps) < len(found[target]):
+                                found[target] = new_steps
+                if not found:
+                    break
+                lift_steps.update(found)
+                lifted = lifted | frozenset(found)
+                fresh = True
 
         footholds = [
             Foothold(

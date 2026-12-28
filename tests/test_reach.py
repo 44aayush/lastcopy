@@ -718,3 +718,44 @@ def test_scp_lifts_iterate_to_fixpoint() -> None:
     fhs = _fh_full_map(reach, u1["arn"])
     assert (r3["arn"], False, True) in fhs
     assert fhs[(r3["arn"], False, True)].access == Access.MAYBE
+
+
+def test_scp_lifts_scale_and_paths_name_only_the_lifts_they_use() -> None:
+    ids = [str(100000000000 + i) for i in range(30)]
+    hub = f"arn:aws:iam::{ids[0]}:role/hub"
+    admin = [inline_policy("p", stmt("Allow", "*", "*"))]
+    trust_hub = policy_doc(
+        {"Effect": "Allow", "Principal": {"AWS": hub}, "Action": "sts:AssumeRole"}
+    )
+    trust_ec2 = policy_doc(
+        {
+            "Effect": "Allow",
+            "Principal": {"Service": "ec2.amazonaws.com"},
+            "Action": "sts:AssumeRole",
+        }
+    )
+    accounts = []
+    for i in ids:
+        roles = [role_dict("admin", i, trust=trust_hub, policies=admin)]
+        if i == ids[0]:
+            roles.append(role_dict("hub", i, trust=trust_ec2, policies=admin))
+        accounts.append(
+            account_dict(
+                i,
+                org_member=True,
+                management_account_id="999999999999",
+                scps=[[policy_doc(stmt("Allow", "*", "*"), stmt("Deny", "rds:*", "*"))]],
+                principals=roles,
+            )
+        )
+    snap = parse_snapshot(snapshot_dict(*accounts))
+    started = time.perf_counter()
+    reach = compute_reach(snap, Evaluator(snap))
+    assert time.perf_counter() - started < 20  # trying combinations would never finish
+
+    target = f"arn:aws:iam::{ids[7]}:role/admin"
+    lifted = [f for f in reach[hub] if f.principal.arn == target and f.ignore_scps]
+    assert lifted and all(f.access == Access.MAYBE for f in lifted)
+    leaves = [s for s in lifted[0].steps if "LeaveOrganization" in s]
+    assert any(ids[7] in s for s in leaves)
+    assert len(leaves) <= 2

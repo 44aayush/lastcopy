@@ -86,7 +86,7 @@ uv run lastcopy analyze prod.snapshot.json backup.snapshot.json
 
 For stores that survive, the report says why. "Locked" means a real lock holds that no credential can lift. "Protected by permissions only" is weaker: a policy change could undo it.
 
-When lastcopy is unsure, it never says `survives`. Two common causes of `conditional` have a remedy:
+When lastcopy is unsure, it does not say `survives`, with one exception: if a store is protected by a service control policy and the organisation's management account is not in the snapshot, it says `survives` and adds a note. Two common causes of `conditional` have a remedy:
 
 - **S3 Object Lock.** A default retention rule protects each object only for a while after it was written, and lastcopy cannot see how old your objects are. If you have checked (for example with S3 Inventory), add `"all_locked_until": "<date>"` to the bucket's `object_lock` in the snapshot.
 - **S3 replication.** It skips objects that existed before the rule. If you have copied those too, set `"complete": true` on the entry in `replicates_to`.
@@ -103,7 +103,7 @@ The "after" verdict assumes the fix is fully in place: the grace period is over 
 uv run lastcopy analyze prod.snapshot.json --fail-on erasable
 ```
 
-This exits with 1 if any store is `erasable`. `conditional` and `delayed` work the same way and include everything worse. Input errors exit with 2, and so does a snapshot with no data stores in it, so a collector that lost its access cannot turn the check green.
+This exits with 1 if any store is `erasable`. `conditional` and `delayed` work the same way and include everything worse. Input errors exit with 2, and so does a snapshot with no data stores in it. If the collector lost access to only some services, the check can still pass: the missing parts appear as warnings on stderr, so read those too.
 
 ## What it does not tell you
 

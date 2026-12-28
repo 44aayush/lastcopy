@@ -46,7 +46,7 @@ def _admin_user() -> dict:
 def _apply_fix_independently(snap, fix: Fix) -> None:
     """Apply a Fix independently to a snapshot using its fix.id to verify claimed verdicts."""
     kind, rest = fix.id.split(":", 1)
-    if kind == "lock-vault":
+    if kind in ("lock-vault", "await-lock"):
         acct_id, region, vault_name = rest.split(":", 2)
         vault_arn = next(
             v.arn
@@ -683,6 +683,85 @@ def test_s3_new_vault_region_rules_and_placeholder() -> None:
         )
     )
     p3 = plan_fixes(analyze(s_multi))
-    assert p3.fixes[0].id == f"backup-vault:{ACCT1}:<REGION>"
+    assert p3.fixes[0].id == f"backup-vault:{ACCT1}:<REGION>:arn:aws:s3:::b3"
     assert "--region '<REGION>'" in p3.fixes[0].commands[1]
     assert "<REGION>" in p3.fixes[0].caution
+
+
+def _plan_for_vault(**vault_kwargs) -> Plan:
+    db = rds_dict("db")
+    point = rp_dict(
+        "r", db["arn"], created_at="2026-12-27T00:00:00Z", delete_at="2027-04-01T00:00:00Z"
+    )
+    vault = vault_dict("v", recovery_points=[point], **vault_kwargs)
+    snap = parse_snapshot(
+        snapshot_dict(
+            account_dict(ACCT1, principals=[_admin_user()], stores=[db], vaults=[vault]),
+            collected_at="2026-12-28T00:00:00Z",
+        )
+    )
+    return plan_fixes(analyze(snap))
+
+
+def test_locking_a_governance_vault_keeps_its_minimum_retention() -> None:
+    fix = _plan_for_vault(locked=True, min_retention_days=90).fixes[0]
+    assert "--min-retention-days 90 --changeable-for-days 3" in fix.commands[1]
+    assert "keeps its minimum retention of 90 days" in fix.caution
+    assert "--max-retention-days" in fix.caution
+
+    fresh = _plan_for_vault().fixes[0]
+    assert "--min-retention-days" not in fresh.commands[1]
+    assert "replaces" not in fresh.caution
+
+
+def test_pending_lock_is_waited_for_not_restarted() -> None:
+    plan = _plan_for_vault(locked=True, lock_date="2026-12-30T12:00:00Z", min_retention_days=30)
+    assert [f.id.split(":")[0] for f in plan.fixes] == ["await-lock"]
+    assert plan.fixes[0].commands == ()
+    assert "30 Dec 2026" in plan.fixes[0].title
+
+    # A lock that only becomes permanent in months protects nothing now.
+    late = _plan_for_vault(locked=True, lock_date="2027-03-30T12:00:00Z", min_retention_days=30)
+    assert [f.id.split(":")[0] for f in late.fixes] == ["backup-vault"]
+
+
+def test_fix_without_commands_has_no_empty_command_block() -> None:
+    from lastcopy.report import render_html, render_text
+
+    db = rds_dict("db")
+    vault = vault_dict(
+        "v",
+        locked=True,
+        lock_date="2026-12-30T00:00:00Z",
+        recovery_points=[rp_dict("r", db["arn"], delete_at="2027-04-01T00:00:00Z")],
+    )
+    analysis = analyze(
+        parse_snapshot(
+            snapshot_dict(
+                account_dict(ACCT1, principals=[_admin_user()], stores=[db], vaults=[vault]),
+                collected_at="2026-12-28T00:00:00Z",
+            )
+        )
+    )
+    plan = plan_fixes(analysis)
+    assert "  Commands:" not in render_text(analysis, plan)
+    assert "<pre>" not in render_html(analysis, plan)
+
+
+def test_buckets_of_unknown_region_get_separate_vaults() -> None:
+    snap = parse_snapshot(
+        snapshot_dict(
+            account_dict(
+                ACCT1,
+                principals=[_admin_user()],
+                stores=[s3_dict("b1", region=None), s3_dict("b2", region=None)],
+            ),
+            regions=["us-east-1", "eu-west-1"],
+        )
+    )
+    fixes = plan_fixes(analyze(snap)).fixes
+    assert len(fixes) == 2
+    for fix in fixes:
+        selection = next(c for c in fix.commands if "create-backup-selection" in c)
+        assert ("b1" in selection) != ("b2" in selection)
+        assert "lifecycle rule" in fix.caution

@@ -841,7 +841,8 @@ def render_text(analysis: Analysis, plan: Plan | None = None, *, color: bool = F
                 for store_name, before_v, after_v in fix.changes:
                     lines.append(f"  Effect: {_clean(store_name)}: {before_v} \u2192 {after_v}")
                 lines.append(f"  Why: {_clean(fix.why)}")
-                lines.append("  Commands:")
+                if fix.commands:
+                    lines.append("  Commands:")
                 for cmd in fix.commands:
                     lines.append(f"    {_clean(cmd)}")
                 lines.append(f"  Caution: {_clean(fix.caution)}")
@@ -1448,7 +1449,8 @@ def render_html(analysis: Analysis, plan: Plan | None = None) -> str:
                 parts.append("</ul>")
                 parts.append(f"<p>{_h(fix.why)}</p>")
                 cmds_block = "\n".join(_h(c) for c in fix.commands)
-                parts.append(f"<pre><code>{cmds_block}</code></pre>")
+                if fix.commands:
+                    parts.append(f"<pre><code>{cmds_block}</code></pre>")
                 parts.append(
                     f'<p class="caution">{_SVGS["warning"]}'
                     f"<span><strong>Caution:</strong> {_h(fix.caution)}</span></p>"
