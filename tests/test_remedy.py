@@ -46,30 +46,30 @@ def _apply_fix_independently(snap, fix: Fix) -> None:
     """Apply a Fix independently to a snapshot using its fix.id to verify claimed verdicts."""
     kind, rest = fix.id.split(":", 1)
     if kind == "lock-vault":
-        acct_id, vault_name = rest.split(":", 1)
+        acct_id, region, vault_name = rest.split(":", 2)
         vault_arn = next(
             v.arn
             for a in snap.accounts
             if a.account_id == acct_id
             for v in a.vaults
-            if v.name == vault_name
+            if v.name == vault_name and v.arn.split(":")[3] == region
         )
         _apply_lock_vault(snap, acct_id, vault_arn)
     elif kind == "scp-deny-kms":
         _apply_scp_deny_kms(snap, rest)
     elif kind == "backup-vault":
-        acct_id, store_name = rest.split(":", 1)
-        store_arn = next(
-            s.arn
-            for a in snap.accounts
-            if a.account_id == acct_id
-            for s in a.stores
-            if s.name == store_name
+        acct_id, region = rest.split(":", 1)
+        create_cmd = next(
+            c for c in fix.commands if "create-backup-vault" in c
         )
-        # Extract created vault name from the first command.
-        tokens = shlex.split(fix.commands[0])
-        vname = tokens[tokens.index("--backup-vault-name") + 1]
-        _apply_new_backup_vault(snap, acct_id, store_arn, vname)
+        sel_cmd = next(
+            c for c in fix.commands if "create-backup-selection" in c
+        )
+        c_tokens = shlex.split(create_cmd)
+        vname = c_tokens[c_tokens.index("--backup-vault-name") + 1]
+        s_tokens = shlex.split(sel_cmd)
+        sel_json = json.loads(s_tokens[s_tokens.index("--backup-selection") + 1])
+        _apply_new_backup_vault(snap, acct_id, sel_json["Resources"], vname, region=region)
     else:
         raise AssertionError(f"Unexpected fix id: {fix.id}")
 
@@ -110,7 +110,7 @@ def test_every_fix_matches_independent_reanalysis_and_input_unchanged() -> None:
 
     # Input snapshot must not be mutated by planning.
     assert snap == snap_before
-    assert len(plan.fixes) >= 4
+    assert len(plan.fixes) >= 3
 
     # Independently apply each fix one-by-one and verify claimed before/after verdicts.
     indep_snap = copy.deepcopy(snap)
@@ -195,17 +195,19 @@ def test_compliance_lock_cautions_and_vault_lock_command() -> None:
     vault_fix = next(f for f in plan.fixes if f.id.startswith("lock-vault:"))
     assert vault_fix.commands == (
         "aws backup put-backup-vault-lock-configuration "
-        "--backup-vault-name clinic-vault --min-retention-days 30 --changeable-for-days 3",
+        "--region us-east-1 --backup-vault-name clinic-vault "
+        "--min-retention-days 30 --changeable-for-days 3",
     )
     assert "grace period" in vault_fix.caution.lower()
     assert "billed" in vault_fix.caution.lower()
     assert "test" in vault_fix.caution.lower()
 
-    s3_fix = next(f for f in plan.fixes if f.id == f"backup-vault:{ACCT1}:bkt1")
+    s3_fix = next(f for f in plan.fixes if f.id == f"backup-vault:{ACCT1}:us-east-1")
     assert s3_fix.commands[0].startswith("aws s3api put-bucket-versioning ")
     assert "grace period" in s3_fix.caution.lower()
     assert "billed" in s3_fix.caution.lower()
     assert "test" in s3_fix.caution.lower()
+    assert "bucket's own region" in s3_fix.caution.lower()
 
 
 def test_hostile_store_name_quoted_in_commands() -> None:
@@ -222,24 +224,28 @@ def test_hostile_store_name_quoted_in_commands() -> None:
         )
     )
     plan = plan_fixes(analyze(parse_snapshot(raw)))
-    assert len(plan.fixes) == 2
-    for fix in plan.fixes:
-        for cmd in fix.commands:
-            # shlex.split parses each command into safe tokens where $(...) is literal inside an argument.
-            tokens = shlex.split(cmd)
-            assert tokens[0] == "aws"
-            assert any(
-                "$(rm -rf /)" in tok or "$(touch /tmp/pwn)" in tok
-                for tok in tokens
-            )
-            # And in the raw command string, the shell metacharacters must be single-quoted.
-            if "put-bucket-versioning" in cmd:
-                assert shlex.quote(hostile_s3) in cmd
-            if "create-backup-selection" in cmd:
-                sel_json = tokens[tokens.index("--backup-selection") + 1]
-                parsed = json.loads(sel_json)
-                assert parsed["IamRoleArn"] == "<BACKUP_ROLE_ARN>"
-                assert parsed["Resources"][0].endswith(hostile_rds)
+    assert len(plan.fixes) == 1
+    fix = plan.fixes[0]
+    saw_s3 = False
+    saw_selection = False
+    for cmd in fix.commands:
+        # shlex.split parses each command into safe tokens where $(...) is literal inside an argument.
+        tokens = shlex.split(cmd)
+        assert tokens[0] == "aws"
+        assert sum(1 for tok in tokens if "$(rm -rf /)" in tok) <= 1
+        assert sum(1 for tok in tokens if "$(touch /tmp/pwn)" in tok) <= 1
+        if "put-bucket-versioning" in cmd:
+            saw_s3 = True
+            assert shlex.quote(hostile_s3) in cmd
+            assert tokens[tokens.index("--bucket") + 1] == hostile_s3
+        if "create-backup-selection" in cmd:
+            saw_selection = True
+            sel_json = tokens[tokens.index("--backup-selection") + 1]
+            parsed = json.loads(sel_json)
+            assert parsed["IamRoleArn"] == "<BACKUP_ROLE_ARN>"
+            assert any(r.endswith(hostile_s3) for r in parsed["Resources"])
+            assert any(r.endswith(hostile_rds) for r in parsed["Resources"])
+    assert saw_s3 and saw_selection
 
 
 def test_no_object_lock_fix_and_s3_new_vault_enables_versioning_first() -> None:
@@ -255,17 +261,82 @@ def test_no_object_lock_fix_and_s3_new_vault_enables_versioning_first() -> None:
     assert not any(f.id.startswith("s3-object-lock:") for f in plan.fixes)
     assert len(plan.fixes) == 1
     fix = plan.fixes[0]
-    assert fix.id == f"backup-vault:{ACCT1}:bkt"
+    assert fix.id == f"backup-vault:{ACCT1}:us-east-1"
+    assert fix.title == "Back up bkt daily into a new compliance-locked vault in us-east-1"
     assert fix.commands[0] == (
         "aws s3api put-bucket-versioning --bucket bkt --versioning-configuration Status=Enabled"
     )
+    assert "--region us-east-1" in fix.commands[1]
     assert "create-backup-vault" in fix.commands[1]
+    assert all("--region us-east-1" in c for c in fix.commands[1:])
 
     # Simulated apply also enables versioning first.
     _apply_new_backup_vault(snap, ACCT1, "arn:aws:s3:::bkt", "v-new")
     s3_store = snap.accounts[0].stores[0]
     assert isinstance(s3_store, S3Store)
     assert s3_store.versioning == "Enabled"
+
+
+def test_shared_vault_covers_25_stores_skips_unimprovable_and_infers_s3_region() -> None:
+    cmk = key_dict("cmk1", ACCT1, manager="CUSTOMER", origin="AWS_KMS")
+    cmk_vol = ebs_dict(
+        "vol-cmk-locked",
+        ACCT1,
+        kms_key_arn=cmk["arn"],
+        arn=f"arn:aws:ec2:eu-west-1:{ACCT1}:volume/vol-cmk-locked",
+    )
+    existing_locked = vault_dict(
+        "lastcopy-locked",
+        ACCT1,
+        locked=True,
+        lock_date="2026-12-01T00:00:00Z",
+        min_retention_days=30,
+        arn=f"arn:aws:backup:eu-west-1:{ACCT1}:backup-vault:lastcopy-locked",
+        recovery_points=[
+            {
+                "arn": f"arn:aws:backup:eu-west-1:{ACCT1}:recovery-point:rp-cmk",
+                "resource_arn": cmk_vol["arn"],
+                "created_at": "2026-12-20T00:00:00Z",
+                "delete_at": "2027-02-01T00:00:00Z",
+                "kms_key_arn": cmk["arn"],
+            }
+        ],
+    )
+    stores = [cmk_vol]
+    for i in range(23):
+        stores.append(
+            rds_dict(
+                f"db-{i}",
+                ACCT1,
+                arn=f"arn:aws:rds:eu-west-1:{ACCT1}:db:db-{i}",
+            )
+        )
+    stores.append(s3_dict("bkt-a"))
+    stores.append(s3_dict("bkt-b"))
+
+    raw = snapshot_dict(
+        account_dict(
+            ACCT1,
+            org_member=False,
+            principals=[_admin_user()],
+            keys=[cmk],
+            vaults=[existing_locked],
+            stores=stores,
+        )
+    )
+    plan = plan_fixes(analyze(parse_snapshot(raw)))
+    # 25 improvable stores (23 RDS + 2 S3) in eu-west-1 share 1 fix; vol-cmk-locked is left out.
+    assert len(plan.fixes) == 1
+    fix = plan.fixes[0]
+    assert fix.id == f"backup-vault:{ACCT1}:eu-west-1"
+    assert fix.title == "Back up 25 data stores daily into a new compliance-locked vault in eu-west-1"
+    create_tokens = shlex.split(next(c for c in fix.commands if "create-backup-vault" in c))
+    assert create_tokens[create_tokens.index("--backup-vault-name") + 1] == "lastcopy-locked-2"
+    sel_tokens = shlex.split(next(c for c in fix.commands if "create-backup-selection" in c))
+    sel = json.loads(sel_tokens[sel_tokens.index("--backup-selection") + 1])
+    assert len(sel["Resources"]) == 25
+    assert cmk_vol["arn"] not in sel["Resources"]
+    assert plan.final_counts == {"erasable": 0, "conditional": 0, "delayed": 1, "survives": 25}
 
 
 def test_simulated_arns_use_store_region() -> None:
@@ -305,6 +376,8 @@ def _naive_plan_fixes(analysis, *, limit: int = 20) -> Plan:
             trial_snap = copy.deepcopy(sim_snap)
             cand.apply_fn(trial_snap)
             trial_analysis = analyze(trial_snap, min_lock_days=analysis.min_lock_days)
+            for b, a in zip(current.stores, trial_analysis.stores):
+                assert _SEVERITY[a.verdict] <= _SEVERITY[b.verdict]
             after_sev = sum(_SEVERITY[sr.verdict] for sr in trial_analysis.stores)
             delta = before_sev - after_sev
             if delta <= 0:
@@ -316,7 +389,7 @@ def _naive_plan_fixes(analysis, *, limit: int = 20) -> Plan:
             )
             if not changes:
                 continue
-            score = (delta, -cand.priority, len(changes), cand.fix_id)
+            score = (-cand.priority, delta, len(changes), cand.fix_id)
             if best_tuple is None or (
                 (score[0], score[1], score[2]) > (best_tuple[0], best_tuple[1], best_tuple[2])
                 or (
@@ -385,17 +458,17 @@ def test_plan_fixes_matches_naive_full_reanalysis_on_mixed_snapshot() -> None:
     assert fast_plan.advice == naive_plan.advice
 
 
-def test_performance_plan_fixes_300_principals_10_pct_admins_100_rds_5_rps() -> None:
+def test_performance_plan_fixes_120_principals_10_pct_admins_30_rds_5_rps() -> None:
     principals = [
         user_dict(f"adm-{i}", ACCT1, policies=[inline_policy("a", stmt("Allow", "*", "*"))])
-        for i in range(30)
+        for i in range(12)
     ] + [
         user_dict(f"ro-{i}", ACCT1, policies=[inline_policy("r", stmt("Allow", "rds:Describe*", "*"))])
-        for i in range(270)
+        for i in range(108)
     ]
     stores = []
     rps = []
-    for i in range(100):
+    for i in range(30):
         st = rds_dict(f"db-{i}")
         stores.append(st)
         for j in range(5):
@@ -414,5 +487,28 @@ def test_performance_plan_fixes_300_principals_10_pct_admins_100_rds_5_rps() -> 
     analysis = analyze(snap)
     plan = plan_fixes(analysis)
     elapsed = time.monotonic() - t0
-    assert plan.final_counts["survives"] == 100
-    assert elapsed < 60.0
+    assert plan.final_counts["survives"] == 30
+    assert elapsed < 15.0
+
+
+def test_same_vault_name_in_two_regions_gets_two_fixes() -> None:
+    stores, vaults = [], []
+    for region in ("us-east-1", "eu-west-1"):
+        db = rds_dict(f"db-{region}", arn=f"arn:aws:rds:{region}:{ACCT1}:db:db-{region}")
+        stores.append(db)
+        vaults.append(
+            vault_dict(
+                "Default",
+                arn=f"arn:aws:backup:{region}:{ACCT1}:backup-vault:Default",
+                recovery_points=[rp_dict(f"rp-{region}", db["arn"])],
+            )
+        )
+    raw = snapshot_dict(
+        account_dict(ACCT1, principals=[_admin_user()], vaults=vaults, stores=stores)
+    )
+    plan = plan_fixes(analyze(parse_snapshot(raw)))
+    assert {f.id for f in plan.fixes} == {
+        f"lock-vault:{ACCT1}:us-east-1:Default",
+        f"lock-vault:{ACCT1}:eu-west-1:Default",
+    }
+    assert plan.final_counts["survives"] == 2

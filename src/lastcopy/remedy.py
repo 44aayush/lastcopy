@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Sequence
 import copy
 from dataclasses import dataclass
 from datetime import timedelta
@@ -68,6 +70,8 @@ class _Candidate:
     affects_reach: bool
     affected_stores: frozenset[str]
     apply_fn: object
+    precomputed_changes: tuple[tuple[str, str, str], ...] | None = None
+    precomputed_delta: int | None = None
 
 
 def _slugify(value: str) -> str:
@@ -75,11 +79,42 @@ def _slugify(value: str) -> str:
     return cleaned[:40] if cleaned else "resource"
 
 
-def _arn_region(arn: str, default: str = "us-east-1") -> str:
+def _arn_region(arn: str) -> str:
     parts = arn.split(":", 5)
     if len(parts) >= 4 and parts[3]:
         return parts[3]
-    return default
+    return ""
+
+
+def _account_s3_region(acct: Account) -> str:
+    counts: Counter[str] = Counter()
+    for store in acct.stores:
+        reg = _arn_region(store.arn)
+        if reg:
+            counts[reg] += 1
+    if not counts:
+        return "us-east-1"
+    return min(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0]
+
+
+def _store_region(store: Store, s3_region: str) -> str:
+    if isinstance(store, S3Store):
+        return s3_region
+    return _arn_region(store.arn) or "us-east-1"
+
+
+def _unique_vault_name(acct: Account, region: str, base: str = "lastcopy-locked") -> str:
+    existing = {
+        v.name
+        for v in acct.vaults
+        if (_arn_region(v.arn) or "us-east-1") == region
+    }
+    if base not in existing:
+        return base
+    idx = 2
+    while f"{base}-{idx}" in existing:
+        idx += 1
+    return f"{base}-{idx}"
 
 
 def _vault_is_locked_now(vault: Vault, collected_at) -> bool:
@@ -133,50 +168,67 @@ def _apply_lock_vault(snap: Snapshot, account_id: str, vault_arn: str) -> None:
 
 
 def _apply_new_backup_vault(
-    snap: Snapshot, account_id: str, store_arn: str, vault_name: str
+    snap: Snapshot,
+    account_id: str,
+    store_arns: str | Sequence[str],
+    vault_name: str,
+    region: str | None = None,
 ) -> None:
     acct = _find_account(snap, account_id)
-    target_store: Store | None = None
-    for store in acct.stores:
-        if store.arn == store_arn:
-            target_store = store
-            break
-    if target_store is None:
+    arn_list = [store_arns] if isinstance(store_arns, str) else list(store_arns)
+    stores_by_arn = {s.arn: s for s in acct.stores}
+    targets = [stores_by_arn[a] for a in arn_list if a in stores_by_arn]
+    if not targets:
         return
 
-    if isinstance(target_store, S3Store):
-        target_store.versioning = "Enabled"
+    if region is None:
+        s3_reg = _account_s3_region(acct)
+        region = _store_region(targets[0], s3_reg)
 
-    region = _arn_region(target_store.arn)
-    if target_store.type in ("rds", "ebs"):
-        rp_kms = target_store.kms_key_arn
-    else:
-        aws_key_arn = f"arn:aws:kms:{region}:{account_id}:key/lastcopy-aws-backup"
-        existing = next((k for k in acct.keys if k.arn == aws_key_arn), None)
-        if existing is None:
-            acct.keys.append(
-                Key(
-                    arn=aws_key_arn,
-                    account_id=account_id,
-                    manager="AWS",
-                    origin="AWS_KMS",
-                    policy=None,
-                )
+    aws_key_arn = f"arn:aws:kms:{region}:{account_id}:key/lastcopy-aws-backup"
+    need_aws_key = any(t.type not in ("rds", "ebs") for t in targets)
+    if need_aws_key and not any(k.arn == aws_key_arn for k in acct.keys):
+        acct.keys.append(
+            Key(
+                arn=aws_key_arn,
+                account_id=account_id,
+                manager="AWS",
+                origin="AWS_KMS",
+                policy=None,
             )
-        rp_kms = aws_key_arn
+        )
+
+    existing_rp_arns = {rp.arn for v in acct.vaults for rp in v.recovery_points}
+    rps: list[RecoveryPoint] = []
+    for target_store in targets:
+        if isinstance(target_store, S3Store):
+            target_store.versioning = "Enabled"
+        rp_kms = (
+            target_store.kms_key_arn
+            if target_store.type in ("rds", "ebs")
+            else aws_key_arn
+        )
+        base_rp_arn = (
+            f"arn:aws:backup:{region}:{account_id}:recovery-point:"
+            f"lastcopy-{_slugify(target_store.name)}"
+        )
+        rp_arn = base_rp_arn
+        suffix = 2
+        while rp_arn in existing_rp_arns:
+            rp_arn = f"{base_rp_arn}-{suffix}"
+            suffix += 1
+        existing_rp_arns.add(rp_arn)
+        rps.append(
+            RecoveryPoint(
+                arn=rp_arn,
+                resource_arn=target_store.arn,
+                created_at=snap.collected_at,
+                delete_at=snap.collected_at + timedelta(days=35),
+                kms_key_arn=rp_kms,
+            )
+        )
 
     vault_arn = f"arn:aws:backup:{region}:{account_id}:backup-vault:{vault_name}"
-    rp_arn = (
-        f"arn:aws:backup:{region}:{account_id}:recovery-point:"
-        f"lastcopy-{_slugify(target_store.name)}"
-    )
-    rp = RecoveryPoint(
-        arn=rp_arn,
-        resource_arn=target_store.arn,
-        created_at=snap.collected_at,
-        delete_at=snap.collected_at + timedelta(days=35),
-        kms_key_arn=rp_kms,
-    )
     acct.vaults.append(
         Vault(
             arn=vault_arn,
@@ -186,7 +238,7 @@ def _apply_new_backup_vault(
             lock_date=snap.collected_at - timedelta(days=1),
             min_retention_days=30,
             policy=None,
-            recovery_points=[rp],
+            recovery_points=rps,
         )
     )
 
@@ -214,14 +266,50 @@ def _apply_scp_deny_kms(snap: Snapshot, account_id: str) -> None:
         acct.scps.append([scp_doc])
 
 
-def _build_candidates(snap: Snapshot, current: Analysis) -> list[_Candidate]:
+def _store_key_arns(
+    store: Store,
+    s3_by_arn: dict[str, S3Store],
+    rps_by_resource: dict[str, list[tuple[Vault, RecoveryPoint]]],
+) -> set[str]:
+    out: set[str] = set()
+    if store.kms_key_arn:
+        out.add(store.kms_key_arn)
+    if isinstance(store, S3Store):
+        for rep in store.replicates_to:
+            dest = s3_by_arn.get(rep.arn)
+            if dest is not None and dest.kms_key_arn:
+                out.add(dest.kms_key_arn)
+    elif isinstance(store, (RdsStore, EbsStore)):
+        for sn in store.snapshots:
+            if sn.kms_key_arn:
+                out.add(sn.kms_key_arn)
+    for _, rp in rps_by_resource.get(store.arn, ()):
+        if rp.kms_key_arn:
+            out.add(rp.kms_key_arn)
+    return out
+
+
+def _build_candidates(
+    snap: Snapshot,
+    current: Analysis,
+    *,
+    vault_filter_cache: dict[tuple[str, str, frozenset[str], str], tuple[list[Store], tuple[tuple[str, str, str], ...], int]] | None = None,
+) -> list[_Candidate]:
     candidates: list[_Candidate] = []
-    non_surviving_accounts: set[str] = {
-        sr.store.account_id for sr in current.stores if sr.verdict != "survives"
+    current_by_arn: dict[str, StoreResult] = {
+        sr.store.arn: sr for sr in current.stores
     }
-    store_by_arn: dict[str, Store] = {
-        sr.store.arn: sr.store for sr in current.stores
+    s3_by_arn: dict[str, S3Store] = {
+        s.arn: s
+        for a in snap.accounts
+        for s in a.stores
+        if isinstance(s, S3Store)
     }
+    rps_by_resource: dict[str, list[tuple[Vault, RecoveryPoint]]] = {}
+    for a in snap.accounts:
+        for v in a.vaults:
+            for rp in v.recovery_points:
+                rps_by_resource.setdefault(rp.resource_arn, []).append((v, rp))
 
     s3_replicators: dict[str, set[str]] = {}
     for acct in snap.accounts:
@@ -230,7 +318,7 @@ def _build_candidates(snap: Snapshot, current: Analysis) -> list[_Candidate]:
                 for rep in s.replicates_to:
                     s3_replicators.setdefault(rep.arn, set()).add(s.arn)
 
-    # 1. Compliance-lock an existing vault holding recovery points.
+    # 1. Compliance-lock an existing vault holding recovery points for non-surviving stores.
     for acct in snap.accounts:
         for vault in acct.vaults:
             if not vault.recovery_points or _vault_is_locked_now(vault, snap.collected_at):
@@ -238,17 +326,21 @@ def _build_candidates(snap: Snapshot, current: Analysis) -> list[_Candidate]:
             rp_store_arns = {
                 rp.resource_arn
                 for rp in vault.recovery_points
-                if rp.resource_arn in store_by_arn
+                if rp.resource_arn in current_by_arn
+                and current_by_arn[rp.resource_arn].verdict != "survives"
             }
             if not rp_store_arns:
                 continue
             q_vault = shlex.quote(vault.name)
+            # Vault names repeat across regions ("Default" exists in each), so the region is
+            # part of both the id, which keys the score cache, and the command.
+            region = vault.arn.split(":")[3]
             candidates.append(
                 _Candidate(
                     priority=0,
-                    fix_id=f"lock-vault:{acct.account_id}:{vault.name}",
+                    fix_id=f"lock-vault:{acct.account_id}:{region}:{vault.name}",
                     cache_tag="",
-                    title=f"Compliance-lock backup vault {vault.name}",
+                    title=f"Compliance-lock backup vault {vault.name} in {region}",
                     why=(
                         "Existing recovery points in an unlocked vault can be deleted by "
                         "privileged credentials; locking the vault makes them immutable "
@@ -257,7 +349,7 @@ def _build_candidates(snap: Snapshot, current: Analysis) -> list[_Candidate]:
                     commands=(
                         (
                             "aws backup put-backup-vault-lock-configuration "
-                            f"--backup-vault-name {q_vault} "
+                            f"--region {shlex.quote(region)} --backup-vault-name {q_vault} "
                             "--min-retention-days 30 --changeable-for-days 3"
                         ),
                     ),
@@ -274,32 +366,21 @@ def _build_candidates(snap: Snapshot, current: Analysis) -> list[_Candidate]:
                 )
             )
 
-    # 2. SCP denying KMS key deletion (only for org_member: true).
+    # 2. SCP denying KMS key deletion (only for org_member: true and non-surviving stores using a CMK).
     for acct in snap.accounts:
-        if acct.org_member is not True or acct.account_id not in non_surviving_accounts:
+        if acct.org_member is not True:
             continue
-        acct_key_arns = {k.arn for k in acct.keys}
-        acct_rp_resources = {
-            rp.resource_arn for v in acct.vaults for rp in v.recovery_points
-        }
-        acct_s3_arns = {s.arn for s in acct.stores if isinstance(s, S3Store)}
+        cust_key_arns = {k.arn for k in acct.keys if k.manager == "CUSTOMER"}
+        if not cust_key_arns:
+            continue
         scp_affected: set[str] = set()
         for sr in current.stores:
-            st = sr.store
-            if (
-                st.account_id == acct.account_id
-                or st.arn in acct_rp_resources
-                or st.kms_key_arn in acct_key_arns
-                or (
-                    isinstance(st, S3Store)
-                    and any(rep.arn in acct_s3_arns for rep in st.replicates_to)
-                )
-                or (
-                    isinstance(st, (RdsStore, EbsStore))
-                    and any(sn.kms_key_arn in acct_key_arns for sn in st.snapshots)
-                )
-            ):
-                scp_affected.add(st.arn)
+            if sr.verdict == "survives":
+                continue
+            if _store_key_arns(sr.store, s3_by_arn, rps_by_resource) & cust_key_arns:
+                scp_affected.add(sr.store.arn)
+        if not scp_affected:
+            continue
 
         scp_doc = json.dumps(
             {
@@ -354,87 +435,167 @@ def _build_candidates(snap: Snapshot, current: Analysis) -> list[_Candidate]:
             )
         )
 
-    # 3. Add a daily backup into a new compliance-locked vault.
-    existing_vault_names = {v.name for acct in snap.accounts for v in acct.vaults}
-    for idx, sr in enumerate(current.stores):
-        store = sr.store
-        if sr.verdict == "survives":
-            continue
-        base_vname = f"lastcopy-locked-{_slugify(store.name)}"
-        vault_name = base_vname
-        if vault_name in existing_vault_names:
-            vault_name = f"{base_vname}-{idx}"
-        plan_json = json.dumps(
-            {
-                "BackupPlanName": f"daily-{_slugify(store.name)}",
-                "Rules": [
-                    {
-                        "RuleName": "daily-immutable",
-                        "TargetBackupVaultName": vault_name,
-                        "ScheduleExpression": "cron(0 5 * * ? *)",
-                        "Lifecycle": {"DeleteAfterDays": 35},
-                    }
-                ],
-            },
-            separators=(",", ":"),
-        )
-        selection_json = json.dumps(
-            {
-                "SelectionName": f"protect-{_slugify(store.name)}",
-                "IamRoleArn": "<BACKUP_ROLE_ARN>",
-                "Resources": [store.arn],
-            },
-            separators=(",", ":"),
-        )
-        q_vault = shlex.quote(vault_name)
-        cmds: list[str] = []
-        affected: set[str] = {store.arn}
-        if isinstance(store, S3Store):
-            if store.versioning != "Enabled":
-                cmds.append(
-                    f"aws s3api put-bucket-versioning --bucket {shlex.quote(store.name)} "
-                    "--versioning-configuration Status=Enabled"
+    # 3. One shared compliance-locked vault per (account, region) covering all stores that improve.
+    for acct in snap.accounts:
+        s3_region = _account_s3_region(acct)
+        stores_by_region: dict[str, list[Store]] = {}
+        for store in acct.stores:
+            sr = current_by_arn.get(store.arn)
+            if sr is None or sr.verdict == "survives":
+                continue
+            reg = _store_region(store, s3_region)
+            stores_by_region.setdefault(reg, []).append(store)
+
+        for region in sorted(stores_by_region):
+            group_stores = stores_by_region[region]
+            vault_name = _unique_vault_name(acct, region)
+            group_arn_set = frozenset(s.arn for s in group_stores)
+            vf_key = (acct.account_id, region, group_arn_set, vault_name)
+
+            cached_vf = vault_filter_cache.get(vf_key) if vault_filter_cache is not None else None
+            if cached_vf is not None:
+                improved_stores, pre_changes, pre_delta = cached_vf
+            else:
+                trial_snap = _clone_snapshot_for_trial(snap)
+                _apply_new_backup_vault(
+                    trial_snap,
+                    acct.account_id,
+                    [s.arn for s in group_stores],
+                    vault_name,
+                    region=region,
                 )
-                affected.update(s3_replicators.get(store.arn, ()))
-        cmds.extend(
-            (
-                f"aws backup create-backup-vault --backup-vault-name {q_vault}",
-                (
-                    "aws backup put-backup-vault-lock-configuration "
-                    f"--backup-vault-name {q_vault} "
-                    "--min-retention-days 30 --changeable-for-days 3"
-                ),
-                f"aws backup create-backup-plan --backup-plan {shlex.quote(plan_json)}",
-                (
-                    "aws backup create-backup-selection "
-                    f"--backup-plan-id {shlex.quote('<BACKUP_PLAN_ID>')} "
-                    f"--backup-selection {shlex.quote(selection_json)}"
-                ),
+                trial_partial = analyze(
+                    trial_snap,
+                    min_lock_days=current.min_lock_days,
+                    reach=current.reach,
+                    only=group_arn_set,
+                )
+                improved_stores = []
+                changes_list: list[tuple[str, str, str]] = []
+                pre_delta = 0
+                for after_sr in trial_partial.stores:
+                    before_sr = current_by_arn[after_sr.store.arn]
+                    diff = _SEVERITY[before_sr.verdict] - _SEVERITY[after_sr.verdict]
+                    if diff > 0:
+                        # The trial's own copy already has versioning on; commands need the real state.
+                        improved_stores.append(before_sr.store)
+                        pre_delta += diff
+                        changes_list.append(
+                            (after_sr.store.name, before_sr.verdict, after_sr.verdict)
+                        )
+                pre_changes = tuple(changes_list)
+                if vault_filter_cache is not None:
+                    vault_filter_cache[vf_key] = (improved_stores, pre_changes, pre_delta)
+
+            if not improved_stores:
+                continue
+
+            covered_arns = tuple(s.arn for s in improved_stores)
+            affected: set[str] = set(covered_arns)
+            has_s3 = False
+            cmds: list[str] = []
+            for s in improved_stores:
+                if isinstance(s, S3Store):
+                    has_s3 = True
+                    if s.versioning != "Enabled":
+                        cmds.append(
+                            f"aws s3api put-bucket-versioning --bucket {shlex.quote(s.name)} "
+                            "--versioning-configuration Status=Enabled"
+                        )
+                        for rep_src_arn in s3_replicators.get(s.arn, ()):
+                            if (
+                                rep_src_arn in current_by_arn
+                                and current_by_arn[rep_src_arn].verdict != "survives"
+                            ):
+                                affected.add(rep_src_arn)
+
+            plan_json = json.dumps(
+                {
+                    "BackupPlanName": f"daily-{vault_name}-{region}",
+                    "Rules": [
+                        {
+                            "RuleName": "daily-immutable",
+                            "TargetBackupVaultName": vault_name,
+                            "ScheduleExpression": "cron(0 5 * * ? *)",
+                            "Lifecycle": {"DeleteAfterDays": 35},
+                        }
+                    ],
+                },
+                separators=(",", ":"),
             )
-        )
-        candidates.append(
-            _Candidate(
-                priority=2,
-                fix_id=f"backup-vault:{store.account_id}:{store.name}",
-                cache_tag=vault_name,
-                title=f"Back up {store.name} daily into a new compliance-locked vault",
-                why=(
-                    "Creates an independent, immutable backup copy with a 30-day "
-                    "minimum retention lock that no credential can delete early."
-                ),
-                commands=tuple(cmds),
-                caution=(
-                    "Compliance vault lock cannot be undone after the 3-day grace period, "
-                    "backup storage is billed until recovery points expire, and you should "
-                    "try this on a test resource first."
-                ),
-                affects_reach=False,
-                affected_stores=frozenset(affected),
-                apply_fn=lambda s, aid=store.account_id, sarn=store.arn, vn=vault_name: _apply_new_backup_vault(
-                    s, aid, sarn, vn
-                ),
+            selection_json = json.dumps(
+                {
+                    "SelectionName": f"protect-{region}",
+                    "IamRoleArn": "<BACKUP_ROLE_ARN>",
+                    "Resources": list(covered_arns),
+                },
+                separators=(",", ":"),
             )
-        )
+            q_vault = shlex.quote(vault_name)
+            q_reg = shlex.quote(region)
+            cmds.extend(
+                (
+                    f"aws backup create-backup-vault --region {q_reg} --backup-vault-name {q_vault}",
+                    (
+                        "aws backup put-backup-vault-lock-configuration "
+                        f"--region {q_reg} --backup-vault-name {q_vault} "
+                        "--min-retention-days 30 --changeable-for-days 3"
+                    ),
+                    f"aws backup create-backup-plan --region {q_reg} --backup-plan {shlex.quote(plan_json)}",
+                    (
+                        "aws backup create-backup-selection "
+                        f"--region {q_reg} "
+                        f"--backup-plan-id {shlex.quote('<BACKUP_PLAN_ID>')} "
+                        f"--backup-selection {shlex.quote(selection_json)}"
+                    ),
+                )
+            )
+            if len(improved_stores) == 1:
+                title = (
+                    f"Back up {improved_stores[0].name} daily into a new "
+                    f"compliance-locked vault in {region}"
+                )
+            else:
+                title = (
+                    f"Back up {len(improved_stores)} data stores daily into a new "
+                    f"compliance-locked vault in {region}"
+                )
+            caution = (
+                "Compliance vault lock cannot be undone after the 3-day grace period, "
+                "backup storage is billed until recovery points expire, and you should "
+                "try this on a test resource first."
+            )
+            if has_s3:
+                caution += (
+                    " A bucket's backup vault must be in the bucket's own region "
+                    "(S3 ARNs carry no region, so verify each bucket's region first)."
+                )
+
+            affected_frozen = frozenset(affected)
+            # Only use precomputed delta/changes when no extra non-surviving S3 replicator needs evaluation.
+            use_precomputed = affected_frozen == group_arn_set
+
+            candidates.append(
+                _Candidate(
+                    priority=2,
+                    fix_id=f"backup-vault:{acct.account_id}:{region}",
+                    cache_tag=f"{vault_name}:{len(covered_arns)}",
+                    title=title,
+                    why=(
+                        "Creates an independent, immutable backup copy with a 30-day "
+                        "minimum retention lock that no credential can delete early."
+                    ),
+                    commands=tuple(cmds),
+                    caution=caution,
+                    affects_reach=False,
+                    affected_stores=affected_frozen,
+                    apply_fn=lambda s, aid=acct.account_id, sarns=covered_arns, vn=vault_name, reg=region: _apply_new_backup_vault(
+                        s, aid, sarns, vn, region=reg
+                    ),
+                    precomputed_changes=pre_changes if use_precomputed else None,
+                    precomputed_delta=pre_delta if use_precomputed else None,
+                )
+            )
 
     return candidates
 
@@ -475,7 +636,11 @@ def _collect_advice(current: Analysis) -> tuple[str, ...]:
 
 
 def plan_fixes(analysis: Analysis, *, limit: int = 20) -> Plan:
-    """Greedily select and verify fixes that reduce store blast-radius severity."""
+    """Select verified fixes, cheapest kind first, then by total severity removed.
+
+    Locking a vault that already holds backups or denying key deletion costs nothing to
+    store, so new backups are only proposed for what those cannot protect.
+    """
     sim_snap = copy.deepcopy(analysis.snapshot)
     total_stores = sum(len(a.stores) for a in sim_snap.accounts)
     if len(analysis.stores) == total_stores:
@@ -502,9 +667,15 @@ def plan_fixes(analysis: Analysis, *, limit: int = 20) -> Plan:
             frozenset[str],
         ],
     ] = {}
+    vault_filter_cache: dict[
+        tuple[str, str, frozenset[str], str],
+        tuple[list[Store], tuple[tuple[str, str, str], ...], int],
+    ] = {}
 
     for _ in range(max(0, limit)):
-        candidates = _build_candidates(sim_snap, current)
+        candidates = _build_candidates(
+            sim_snap, current, vault_filter_cache=vault_filter_cache
+        )
         if not candidates:
             break
 
@@ -520,6 +691,11 @@ def plan_fixes(analysis: Analysis, *, limit: int = 20) -> Plan:
             cached = score_cache.get(ckey)
             if cached is not None:
                 delta, changes, score, _ = cached
+            elif cand.precomputed_delta is not None and cand.precomputed_changes is not None:
+                delta = cand.precomputed_delta
+                changes = cand.precomputed_changes
+                score = (-cand.priority, delta, len(changes), cand.fix_id)
+                score_cache[ckey] = (delta, changes, score, cand.affected_stores)
             else:
                 trial_snap = _clone_snapshot_for_trial(sim_snap)
                 cand.apply_fn(trial_snap)  # type: ignore[operator]
@@ -539,7 +715,7 @@ def plan_fixes(analysis: Analysis, *, limit: int = 20) -> Plan:
                             (after_sr.store.name, before_sr.verdict, after_sr.verdict)
                         )
                 changes = tuple(changes_list)
-                score = (delta, -cand.priority, len(changes), cand.fix_id)
+                score = (-cand.priority, delta, len(changes), cand.fix_id)
                 score_cache[ckey] = (delta, changes, score, cand.affected_stores)
 
             if delta <= 0 or not changes:
@@ -587,6 +763,7 @@ def plan_fixes(analysis: Analysis, *, limit: int = 20) -> Plan:
 
         if best_cand.affects_reach:
             score_cache.clear()
+            vault_filter_cache.clear()
         else:
             touched = best_cand.affected_stores
             to_drop = [
@@ -596,6 +773,13 @@ def plan_fixes(analysis: Analysis, *, limit: int = 20) -> Plan:
             ]
             for k in to_drop:
                 del score_cache[k]
+            vf_to_drop = [
+                k
+                for k in vault_filter_cache
+                if k[2] & touched
+            ]
+            for k in vf_to_drop:
+                del vault_filter_cache[k]
 
     return Plan(
         fixes=tuple(chosen_fixes),

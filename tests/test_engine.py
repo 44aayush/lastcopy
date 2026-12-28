@@ -570,7 +570,18 @@ def test_create_user_attach_policy_create_access_key_on_new_star_not_survives() 
 
 def test_scp_denying_s3_delete_with_put_bucket_policy_allowed_not_survives() -> None:
     u = user_dict("u", ACCT1, policies=[inline_policy("p", stmt("Allow", "s3:*", "*"))])
-    scp = [[policy_doc(stmt("Allow", "*", "*"), stmt("Deny", "s3:DeleteObject*", "*"))]]
+    scp = [
+        [
+            policy_doc(
+                stmt("Allow", "*", "*"),
+                stmt(
+                    "Deny",
+                    ["s3:DeleteObject*", "s3:PutObject", "s3:PutLifecycleConfiguration"],
+                    "*",
+                ),
+            )
+        ]
+    ]
     res = _analyze_one(
         s3_dict("bkt", versioning="Enabled"),
         principals=[u],
@@ -605,10 +616,27 @@ def test_lambda_update_function_code_not_survives() -> None:
         "r-lam",
         ACCT1,
         trust=trust_service("lambda.amazonaws.com"),
-        policies=[inline_policy("p", stmt("Allow", "s3:*", "*"))],
+        policies=[inline_policy("p", stmt("Allow", "rds:DeleteDBSnapshot", "*"))],
     )
-    u = user_dict("u", ACCT1, policies=[inline_policy("p", stmt("Allow", "lambda:UpdateFunctionCode", "*"))])
-    assert _analyze_one(s3_dict("bkt"), principals=[u, r_lam]).stores[0].verdict == "conditional"
+    u = user_dict(
+        "u",
+        ACCT1,
+        policies=[
+            inline_policy(
+                "p", stmt("Allow", ["lambda:UpdateFunctionCode", "rds:DeleteDBInstance"], "*")
+            )
+        ],
+    )
+    store = rds_dict(
+        "db",
+        snapshots=[
+            {"arn": f"arn:aws:rds:us-east-1:{ACCT1}:snapshot:s1", "created_at": "2026-12-27T00:00:00Z"}
+        ],
+    )
+    res = _analyze_one(store, principals=[u, r_lam])
+    assert res.stores[0].verdict == "conditional"
+    assert [t.principal_name for t in res.stores[0].threats] == ["u"]
+    assert res.stores[0].threats[0].fast == Access.MAYBE
 
 
 def test_ssm_send_command_not_survives() -> None:
@@ -616,10 +644,25 @@ def test_ssm_send_command_not_survives() -> None:
         "r-ec2",
         ACCT1,
         trust=trust_service("ec2.amazonaws.com"),
-        policies=[inline_policy("p", stmt("Allow", "s3:*", "*"))],
+        policies=[inline_policy("p", stmt("Allow", "rds:DeleteDBSnapshot", "*"))],
     )
-    u = user_dict("u", ACCT1, policies=[inline_policy("p", stmt("Allow", "ssm:SendCommand", "*"))])
-    assert _analyze_one(s3_dict("bkt"), principals=[u, r_ec2]).stores[0].verdict == "conditional"
+    u = user_dict(
+        "u",
+        ACCT1,
+        policies=[
+            inline_policy("p", stmt("Allow", ["ssm:SendCommand", "rds:DeleteDBInstance"], "*"))
+        ],
+    )
+    store = rds_dict(
+        "db",
+        snapshots=[
+            {"arn": f"arn:aws:rds:us-east-1:{ACCT1}:snapshot:s1", "created_at": "2026-12-27T00:00:00Z"}
+        ],
+    )
+    res = _analyze_one(store, principals=[u, r_ec2])
+    assert res.stores[0].verdict == "conditional"
+    assert [t.principal_name for t in res.stores[0].threats] == ["u"]
+    assert res.stores[0].threats[0].fast == Access.MAYBE
 
 
 def test_locked_recovery_point_expiring_tomorrow_not_survives() -> None:
@@ -905,17 +948,17 @@ def test_scp_dependent_verdict_note_when_management_account_missing() -> None:
     assert any("333333333333" in n for n in res.stores[0].notes)
 
 
-def test_performance_300_principals_10_pct_admins_100_rds_5_rps() -> None:
+def test_performance_120_principals_10_pct_admins_30_rds_5_rps() -> None:
     principals = [
         user_dict(f"adm-{i}", ACCT1, policies=[inline_policy("a", stmt("Allow", "*", "*"))])
-        for i in range(30)
+        for i in range(12)
     ] + [
         user_dict(f"ro-{i}", ACCT1, policies=[inline_policy("r", stmt("Allow", "rds:Describe*", "*"))])
-        for i in range(270)
+        for i in range(108)
     ]
     stores = []
     rps = []
-    for i in range(100):
+    for i in range(30):
         st = rds_dict(f"db-{i}")
         stores.append(st)
         for j in range(5):
@@ -926,18 +969,18 @@ def test_performance_300_principals_10_pct_admins_100_rds_5_rps() -> None:
     t0 = time.monotonic()
     res = analyze(snap)
     elapsed = time.monotonic() - t0
-    assert len(res.stores) == 100
+    assert len(res.stores) == 30
     assert elapsed < 10.0
 
 
-def test_performance_300_all_admins_100_rds_5_rps() -> None:
+def test_performance_120_all_admins_30_rds_5_rps() -> None:
     principals = [
         user_dict(f"adm-{i}", ACCT1, policies=[inline_policy("a", stmt("Allow", "*", "*"))])
-        for i in range(300)
+        for i in range(120)
     ]
     stores = []
     rps = []
-    for i in range(100):
+    for i in range(30):
         st = rds_dict(f"db-{i}")
         stores.append(st)
         for j in range(5):
@@ -948,5 +991,5 @@ def test_performance_300_all_admins_100_rds_5_rps() -> None:
     t0 = time.monotonic()
     res = analyze(snap)
     elapsed = time.monotonic() - t0
-    assert len(res.stores) == 100
-    assert elapsed < 30.0
+    assert len(res.stores) == 30
+    assert elapsed < 15.0

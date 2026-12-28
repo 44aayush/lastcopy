@@ -50,13 +50,21 @@ def _sample_analysis_and_plan():
                 s3_dict(
                     "locked-cmk",
                     versioning="Enabled",
-                    object_lock={"mode": "COMPLIANCE", "days": 30},
+                    object_lock={
+                        "mode": "COMPLIANCE",
+                        "days": 30,
+                        "all_locked_until": "2027-12-28T00:00:00Z",
+                    },
                     kms_key_arn=cmk["arn"],
                 ),
                 s3_dict(
                     "safe-bkt",
                     versioning="Enabled",
-                    object_lock={"mode": "COMPLIANCE", "days": 365},
+                    object_lock={
+                        "mode": "COMPLIANCE",
+                        "days": 365,
+                        "all_locked_until": "2027-12-28T00:00:00Z",
+                    },
                 ),
             ],
         ),
@@ -282,7 +290,11 @@ def test_display_order_puts_access_key_user_ahead_of_admin_role() -> None:
 
 
 def test_defensive_lookup_for_threat_arn_not_in_snapshot() -> None:
-    snap = parse_snapshot(snapshot_dict(account_dict(ACCT1, stores=[s3_dict("bkt")])))
+    snap = parse_snapshot(
+        snapshot_dict(
+            account_dict(ACCT1, principals=[user_dict("someone", ACCT1)], stores=[s3_dict("bkt")])
+        )
+    )
     store = snap.accounts[0].stores[0]
     copy = Copy(id=f"{store.arn}#live", kind="live", label="live data", created_at=None, verified=True)
     route = Route(
@@ -298,7 +310,7 @@ def test_defensive_lookup_for_threat_arn_not_in_snapshot() -> None:
         principal_name="synthetic-external",
         fast=Access.YES,
         eventual=Access.YES,
-        results=[CopyResult(copy=copy, fast=Access.YES, eventual=Access.YES, route=route)],
+        results=[CopyResult(copy=copy, fast=Access.YES, eventual=Access.YES, fast_route=route, eventual_route=route)],
     )
     analysis = Analysis(
         snapshot=snap,
@@ -362,7 +374,7 @@ def test_copies_collapsed_dates_surviving_permissions_and_unverified_replica() -
         account_dict(
             ACCT1,
             principals=[admin],
-            stores=[s3_dict("web-bkt", replicates_to=["arn:aws:s3:::external-replica"])],
+            stores=[s3_dict("web-bkt", replicates_to=[{"arn": "arn:aws:s3:::external-replica", "complete": False}])],
         )
     )
     doc_unv = render_html(analyze(parse_snapshot(raw_unv)), None)
