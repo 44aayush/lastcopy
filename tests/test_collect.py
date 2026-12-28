@@ -275,6 +275,7 @@ def test_collect_full_moto_estate_and_analyze() -> None:
 
     ver_bkt = next(s for s in acct.stores if isinstance(s, S3Store) and s.name == "versioned-bkt")
     assert ver_bkt.kms_key_arn == key_arn
+    assert ver_bkt.region == region
 
     ebs_store = next(s for s in acct.stores if isinstance(s, EbsStore) and s.name == vol_id)
     assert len(ebs_store.snapshots) == 1  # aws:backup:source-resource snapshot skipped
@@ -711,6 +712,7 @@ def test_stubbed_org_scps_locks_pagination_kms_and_fallbacks() -> None:
 
     # S3 details
     eu_bkt = next(s for s in a.stores if isinstance(s, S3Store) and s.name == "eu-bkt")
+    assert eu_bkt.region == "eu-west-1"
     assert eu_bkt.mfa_delete is True
     assert eu_bkt.object_lock is None
     assert eu_bkt.replicates_to == [S3Replica(arn="arn:aws:s3:::dr-bkt", complete=False)]

@@ -153,6 +153,7 @@ def key_dict(
 def s3_dict(
     name: str = "bkt",
     *,
+    region: str | None = "us-east-1",
     versioning: str = "Off",
     mfa_delete: bool = False,
     object_lock: dict[str, Any] | None = None,
@@ -161,7 +162,7 @@ def s3_dict(
     kms_key_arn: str | None = None,
     arn: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    out: dict[str, Any] = {
         "type": "s3",
         "arn": arn or f"arn:aws:s3:::{name}",
         "name": name,
@@ -172,6 +173,9 @@ def s3_dict(
         "policy": policy,
         "replicates_to": replicates_to or [],
     }
+    if region is not None:
+        out["region"] = region
+    return out
 
 
 def rds_dict(

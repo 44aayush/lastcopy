@@ -36,3 +36,10 @@ jobs:
 
       - name: Run full test suite
         run: uv run --with pytest --with 'moto[all]' --with boto3 python -m pytest -q
+
+      - name: Build and smoke-test wheel
+        run: |
+          uv build
+          uv venv .venv-smoke
+          uv pip install --python .venv-smoke dist/*.whl
+          (cd "$(mktemp -d)" && "$GITHUB_WORKSPACE/.venv-smoke/bin/lastcopy" demo > /dev/null)

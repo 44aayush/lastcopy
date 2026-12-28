@@ -18,7 +18,7 @@ uv run lastcopy demo --format html -o report.html
 The demo is a fictional clinic whose backups all look fine at first glance. Part of its output:
 
 ```text
-3 of 5 data stores can be erased, backups included, with one stolen credential
+3 of 5 data stores can be erased, backups included, with one stolen credential, and 1 more might be
 The access key of ci-deploy is enough: whoever holds it can erase appointments, patient-records and website-assets, with every backup.
 Summary: 3 erasable, 0 conditional, 1 delayed, 1 store survives
 
@@ -36,11 +36,12 @@ Summary: 3 erasable, 0 conditional, 1 delayed, 1 store survives
   Other credentials that can do the same: ops-role and sso-admin
 ...
 
-Recommended fixes:
-Each fix was tested by re-running the analysis with it applied.
-End state: 0 erasable, 0 conditional, 0 delayed, 5 stores survive
 1. Compliance-lock backup vault clinic-vault in us-east-1
   Effect: patient-records: erasable → survives
+  Why: Existing recovery points in an unlocked vault can be deleted by privileged credentials; locking the vault makes them immutable after the grace period.
+  Commands:
+    aws backup list-recovery-points-by-backup-vault --region us-east-1 --backup-vault-name clinic-vault
+    aws backup put-backup-vault-lock-configuration --region us-east-1 --backup-vault-name clinic-vault --changeable-for-days 3
 ...
 ```
 
@@ -66,7 +67,7 @@ End state: 0 erasable, 0 conditional, 0 delayed, 5 stores survive
    uv run lastcopy analyze prod.snapshot.json --format html -o report.html
    ```
 
-If your backups live in a second account, collect that one too and pass both files. Only then can lastcopy follow roles that cross between them:
+If your backups live in a second account, collect that one too, on the same day, and pass both files. Only then can lastcopy follow roles that cross between them:
 
 ```sh
 uv run lastcopy analyze prod.snapshot.json backup.snapshot.json
@@ -83,16 +84,18 @@ uv run lastcopy analyze prod.snapshot.json backup.snapshot.json
 | `delayed` | Possible, but the attacker has to wait days, so you have a chance to notice |
 | `survives` | No single credential can erase every copy |
 
-For stores that survive, the report says why. "Locked" means a real lock holds that nobody can lift. "Protected by permissions only" is weaker: a policy change could undo it.
+For stores that survive, the report says why. "Locked" means a real lock holds that no credential can lift. "Protected by permissions only" is weaker: a policy change could undo it.
 
-When lastcopy is unsure, it says `conditional`. Two common causes have a remedy:
+When lastcopy is unsure, it never says `survives`. Two common causes of `conditional` have a remedy:
 
 - **S3 Object Lock.** A default retention rule protects each object only for a while after it was written, and lastcopy cannot see how old your objects are. If you have checked (for example with S3 Inventory), add `"all_locked_until": "<date>"` to the bucket's `object_lock` in the snapshot.
 - **S3 replication.** It skips objects that existed before the rule. If you have copied those too, set `"complete": true` on the entry in `replicates_to`.
 
 ## Before you apply a fix
 
-Read the caution printed with it. A compliance lock cannot be removed by anyone, including you and AWS support, and you pay for the storage until it expires. That is the point of it, so try it on a test resource first.
+Read the caution printed with it. The suggested vault locks have a grace period of 3 days. During those days you can still remove the lock, and so can an attacker. After that nobody can, including you and AWS Support, and you pay for the storage until each backup expires. A backup with no expiry date is then kept for good. Try it on a test vault first.
+
+The "after" verdict assumes the fix is fully in place: the grace period is over and the first new backup has completed. Collect a new snapshot then, and check.
 
 ## Use it in CI
 
@@ -100,12 +103,13 @@ Read the caution printed with it. A compliance lock cannot be removed by anyone,
 uv run lastcopy analyze prod.snapshot.json --fail-on erasable
 ```
 
-This exits with 1 if any store is `erasable`. `conditional` and `delayed` work the same way and include everything worse. Input errors exit with 2.
+This exits with 1 if any store is `erasable`. `conditional` and `delayed` work the same way and include everything worse. Input errors exit with 2, and so does a snapshot with no data stores in it, so a collector that lost its access cannot turn the check green.
 
 ## What it does not tell you
 
 - **Whether your backups restore.** Only a test restore shows that.
-- **Anything about the root user.** Root can undo everything except a compliance lock. Protect it with MFA and do not use it.
+- **Anything about the root user.** Root can undo almost everything except a compliance lock. Protect it with MFA and do not use it.
+- **Account closure.** Closing an AWS account defeats every lock in it: AWS deletes the contents after 90 days. The root user can close an account, and so can an administrator of your organisation's management account. AWS Support can reopen it within those 90 days, so act on any closure notice at once.
 - **Services it does not know:** Aurora, EFS, FSx, Redshift, and other clouds. Aurora databases produce a warning.
 - **Damage from inside a database** (SQL `DROP`), public buckets, or session policies.
 - **Every way to gain privileges.** It covers the common ones, listed in [docs/design.md](docs/design.md), not every AWS service.
@@ -115,7 +119,7 @@ This exits with 1 if any store is `erasable`. `conditional` and `delayed` work t
 
 It assumes that setting RDS backup retention to 0 deletes the existing automated backups.
 
-**How far it has been tested:** the analysis has an extensive test suite and two adversarial reviews. The collector has been tested against a simulated AWS (moto) and AWS's published API definitions, not yet against a live account. Check the first report you get against what you know about your own setup.
+**How far it has been tested:** lastcopy was written and reviewed by AI models. The analysis has an extensive test suite, its path-finding was compared with a second implementation on thousands of random setups (both share the same IAM policy evaluator), and it went through three adversarial reviews. No human security expert has audited it. The collector has been tested against a simulated AWS (moto) and AWS's published API definitions, not yet against a live account. Check the first report you get against what you know about your own setup.
 
 ## How it decides
 

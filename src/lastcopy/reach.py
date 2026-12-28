@@ -1061,19 +1061,25 @@ class _ReachGraph:
         if deny_ps:
             can_det_u = self._could_id(x, "iam:DetachUserPolicy", elev_x)
             can_del_u = self._could_id(x, "iam:DeleteUserPolicy", elev_x)
+            can_put_u = self._could_id(x, "iam:PutUserPolicy", elev_x)
             can_det_r = self._could_id(x, "iam:DetachRolePolicy", elev_x)
             can_del_r = self._could_id(x, "iam:DeleteRolePolicy", elev_x)
+            can_put_r = self._could_id(x, "iam:PutRolePolicy", elev_x)
             can_rem_g = self._could_id(x, "iam:RemoveUserFromGroup", elev_x)
             can_del_gp = self._could_id(x, "iam:DeleteGroupPolicy", elev_x)
             can_det_gp = self._could_id(x, "iam:DetachGroupPolicy", elev_x)
+            can_put_gp = self._could_id(x, "iam:PutGroupPolicy", elev_x)
             if (
                 can_det_u
                 or can_del_u
+                or can_put_u
                 or can_det_r
                 or can_del_r
+                or can_put_r
                 or can_rem_g
                 or can_del_gp
                 or can_det_gp
+                or can_put_gp
                 or can_create_ver
             ):
                 any_grp_rem = Access.NO
@@ -1093,6 +1099,23 @@ class _ReachGraph:
                         )
                         if a > any_grp_rem:
                             any_grp_rem = a
+
+                any_grp_inline_rem = any_grp_rem
+                if can_put_gp and any_grp_inline_rem < Access.MAYBE:
+                    a = min(
+                        Access.MAYBE,
+                        self.evaluator.access(
+                            x,
+                            "iam:PutGroupPolicy",
+                            grp_any_res,
+                            elevated=elev_x,
+                            ignore_scps=ignore_scps,
+                            denies_removed=denies_x,
+                            boundary_removed=bnd_x,
+                        ),
+                    )
+                    if a > any_grp_inline_rem:
+                        any_grp_inline_rem = a
 
                 for y in deny_ps:
                     if y.arn == x.arn and denies_x:
@@ -1131,23 +1154,29 @@ class _ReachGraph:
                             )
                         return det_u_cached
 
-                    def _del_u() -> Access:
+                    def _del_u() -> tuple[Access, str]:
                         nonlocal del_u_cached
                         if del_u_cached is None:
-                            del_u_cached = (
-                                self.evaluator.access(
-                                    x,
-                                    "iam:DeleteUserPolicy",
-                                    y_res,
-                                    elevated=elev_x,
-                                    ignore_scps=ignore_scps,
-                                    denies_removed=denies_x,
-                                    boundary_removed=bnd_x,
-                                )
-                                if can_del_u
-                                else Access.NO
-                            )
-                        return del_u_cached
+                            best_a = Access.NO
+                            best_s = ""
+                            for act in ("iam:DeleteUserPolicy", "iam:PutUserPolicy"):
+                                if (can_del_u if act == "iam:DeleteUserPolicy" else can_put_u):
+                                    ua = self.evaluator.access(
+                                        x,
+                                        act,
+                                        y_res,
+                                        elevated=elev_x,
+                                        ignore_scps=ignore_scps,
+                                        denies_removed=denies_x,
+                                        boundary_removed=bnd_x,
+                                    )
+                                    if ua > best_a:
+                                        best_a = ua
+                                        best_s = act
+                                        if best_a == Access.YES:
+                                            break
+                            del_u_cached = (best_a, best_s)  # type: ignore[assignment]
+                        return del_u_cached  # type: ignore[return-value]
 
                     def _det_r() -> Access:
                         nonlocal det_r_cached
@@ -1167,31 +1196,42 @@ class _ReachGraph:
                             )
                         return det_r_cached
 
-                    def _del_r() -> Access:
+                    def _del_r() -> tuple[Access, str]:
                         nonlocal del_r_cached
                         if del_r_cached is None:
-                            del_r_cached = (
-                                self.evaluator.access(
-                                    x,
-                                    "iam:DeleteRolePolicy",
-                                    y_res,
-                                    elevated=elev_x,
-                                    ignore_scps=ignore_scps,
-                                    denies_removed=denies_x,
-                                    boundary_removed=bnd_x,
-                                )
-                                if can_del_r
-                                else Access.NO
-                            )
-                        return del_r_cached
+                            best_a = Access.NO
+                            best_s = ""
+                            for act in ("iam:DeleteRolePolicy", "iam:PutRolePolicy"):
+                                if (can_del_r if act == "iam:DeleteRolePolicy" else can_put_r):
+                                    ra = self.evaluator.access(
+                                        x,
+                                        act,
+                                        y_res,
+                                        elevated=elev_x,
+                                        ignore_scps=ignore_scps,
+                                        denies_removed=denies_x,
+                                        boundary_removed=bnd_x,
+                                    )
+                                    if ra > best_a:
+                                        best_a = ra
+                                        best_s = act
+                                        if best_a == Access.YES:
+                                            break
+                            del_r_cached = (best_a, best_s)  # type: ignore[assignment]
+                        return del_r_cached  # type: ignore[return-value]
 
-                    def _grp_act(g_arn: str, inline_kind: bool) -> Access:
+                    def _grp_act(g_arn: str, inline_kind: bool) -> tuple[Access, str]:
                         g_res = Resource(
                             arn=g_arn, account_id=y.account_id, policy=None, kind="other"
                         )
                         best_ga = Access.NO
-                        gp_act = "iam:DeleteGroupPolicy" if inline_kind else "iam:DetachGroupPolicy"
-                        for act in ("iam:RemoveUserFromGroup", gp_act):
+                        best_act = ""
+                        acts_to_try = (
+                            ("iam:RemoveUserFromGroup", "iam:DeleteGroupPolicy", "iam:PutGroupPolicy")
+                            if inline_kind
+                            else ("iam:RemoveUserFromGroup", "iam:DetachGroupPolicy")
+                        )
+                        for act in acts_to_try:
                             if self._could_id(x, act, elev_x):
                                 ga = self.evaluator.access(
                                     x,
@@ -1204,9 +1244,10 @@ class _ReachGraph:
                                 )
                                 if ga > best_ga:
                                     best_ga = ga
+                                    best_act = act
                                     if best_ga == Access.YES:
                                         break
-                        return best_ga
+                        return best_ga, best_act
 
                     def _all_grps_rem() -> Access:
                         nonlocal all_grps_rem_cached
@@ -1216,7 +1257,8 @@ class _ReachGraph:
                             else:
                                 acc_all = Access.YES
                                 for g_arn in y.groups:
-                                    acc_all = min(acc_all, _grp_act(g_arn, False))
+                                    ga, _ = _grp_act(g_arn, False)
+                                    acc_all = min(acc_all, ga)
                                     if acc_all == Access.NO:
                                         break
                                 all_grps_rem_cached = acc_all
@@ -1248,10 +1290,10 @@ class _ReachGraph:
 
                         if y.type == "role":
                             if pol.arn is None:
-                                del_acc = _del_r()
+                                del_acc, del_act_name = _del_r()
                                 if del_acc > pol_acc:
                                     pol_acc = del_acc
-                                    pol_act = "iam:DeleteRolePolicy"
+                                    pol_act = del_act_name
                             else:
                                 det_acc = _det_r()
                                 if det_acc >= cpv_acc:
@@ -1269,19 +1311,19 @@ class _ReachGraph:
                                     None,
                                 )
                                 if y.groups is not None and matched_g is not None:
-                                    ga = _grp_act(matched_g, True)
+                                    ga, g_act_name = _grp_act(matched_g, True)
                                     if ga > pol_acc:
                                         pol_acc = ga
-                                        pol_act = "iam:RemoveUserFromGroup"
+                                        pol_act = g_act_name
                                 else:
-                                    if any_grp_rem > pol_acc:
-                                        pol_acc = any_grp_rem
+                                    if any_grp_inline_rem > pol_acc:
+                                        pol_acc = any_grp_inline_rem
                                         pol_act = "iam:RemoveUserFromGroup"
                             elif pol.arn is None:
-                                del_acc = _del_u()
+                                del_acc, del_act_name = _del_u()
                                 if del_acc > pol_acc:
                                     pol_acc = del_acc
-                                    pol_act = "iam:DeleteUserPolicy"
+                                    pol_act = del_act_name
                             else:
                                 if cpv_acc > pol_acc:
                                     pol_acc = cpv_acc
@@ -1341,20 +1383,21 @@ class _ReachGraph:
                 for act in ("iam:DeleteRolePermissionsBoundary", "iam:PutRolePermissionsBoundary")
                 if self._could_id(x, act, elev_x)
             ]
-            if bnd_u_acts or bnd_r_acts or can_create_ver:
+            if bnd_u_acts or bnd_r_acts or can_create_ver or can_set_def_ver:
+                any_pol_res = Resource(
+                    arn=f"arn:aws:iam::{x.account_id}:policy/*",
+                    account_id=x.account_id,
+                    policy=None,
+                    kind="other",
+                    any_resource=True,
+                )
                 any_pol_cpv = (
                     min(
                         Access.MAYBE,
                         self.evaluator.access(
                             x,
                             "iam:CreatePolicyVersion",
-                            Resource(
-                                arn=f"arn:aws:iam::{x.account_id}:policy/*",
-                                account_id=x.account_id,
-                                policy=None,
-                                kind="other",
-                                any_resource=True,
-                            ),
+                            any_pol_res,
                             elevated=elev_x,
                             ignore_scps=ignore_scps,
                             denies_removed=denies_x,
@@ -1362,6 +1405,22 @@ class _ReachGraph:
                         ),
                     )
                     if can_create_ver
+                    else Access.NO
+                )
+                any_pol_sdv = (
+                    min(
+                        Access.MAYBE,
+                        self.evaluator.access(
+                            x,
+                            "iam:SetDefaultPolicyVersion",
+                            any_pol_res,
+                            elevated=elev_x,
+                            ignore_scps=ignore_scps,
+                            denies_removed=denies_x,
+                            boundary_removed=bnd_x,
+                        ),
+                    )
+                    if can_set_def_ver
                     else Access.NO
                 )
 
@@ -1410,6 +1469,32 @@ class _ReachGraph:
                         elif any_pol_cpv > best_acc:
                             best_acc = any_pol_cpv
                             best_act = "iam:CreatePolicyVersion"
+                    if best_acc < Access.MAYBE and can_set_def_ver:
+                        if y.boundary_arn is not None:
+                            if not y.boundary_arn.startswith("arn:aws:iam::aws:policy/"):
+                                acc = min(
+                                    Access.MAYBE,
+                                    self.evaluator.access(
+                                        x,
+                                        "iam:SetDefaultPolicyVersion",
+                                        Resource(
+                                            arn=y.boundary_arn,
+                                            account_id=y.account_id,
+                                            policy=None,
+                                            kind="other",
+                                        ),
+                                        elevated=elev_x,
+                                        ignore_scps=ignore_scps,
+                                        denies_removed=denies_x,
+                                        boundary_removed=bnd_x,
+                                    ),
+                                )
+                                if acc > best_acc:
+                                    best_acc = acc
+                                    best_act = "iam:SetDefaultPolicyVersion"
+                        elif any_pol_sdv > best_acc:
+                            best_acc = any_pol_sdv
+                            best_act = "iam:SetDefaultPolicyVersion"
                     if best_acc > Access.NO:
                         step = (
                             f"{x_lbl} removes own permissions boundary via {best_act}"
@@ -1617,143 +1702,171 @@ def compute_reach(
     result: dict[str, list[Foothold]] = {}
 
     for start in graph.start_principals:
-        settled_base = _run_dijkstra(graph, start, ignore_scps_accounts)
-        fh_map: dict[tuple[str, bool, bool, bool, bool], tuple[Access, tuple[str, ...]]] = {
-            (
-                node_arn,
-                node_e,
-                node_d,
-                node_b,
-                graph.by_arn[node_arn].account_id in ignore_scps_accounts,
-            ): (acc, steps)
-            for (node_arn, node_e, node_d, node_b), (acc, steps) in settled_base.items()
+        fh_map: dict[tuple[str, bool, bool, bool, bool], tuple[Access, tuple[str, ...]]] = {}
+        best_lift_states: dict[frozenset[str], tuple[Access, tuple[str, ...]]] = {
+            ignore_scps_accounts: (Access.YES, ())
         }
+        explored_states: set[frozenset[str]] = set()
+        lseq = 0
+        lift_heap: list[tuple[int, int, int, frozenset[str], tuple[str, ...]]] = [
+            (-int(Access.YES), 0, lseq, ignore_scps_accounts, ())
+        ]
 
-        lifted_from_mgmt: dict[str, Access] = {}
-        if org_members_by_mgmt:
-            best_lift_by_mgmt: dict[str, tuple[Access, tuple[str, ...]]] = {}
-            for (node_arn, node_e, node_d, node_b), (node_acc, node_steps) in settled_base.items():
+        while lift_heap:
+            neg_lacc, _, _, cur_lifted, cur_lift_steps = heapq.heappop(lift_heap)
+            if cur_lifted in explored_states:
+                continue
+            explored_states.add(cur_lifted)
+            cur_lift_acc = Access(-neg_lacc)
+
+            settled = _run_dijkstra(graph, start, cur_lifted)
+            for (node_arn, node_e, node_d, node_b), (node_acc, node_steps) in settled.items():
                 node_p = graph.by_arn[node_arn]
-                mgmt_id = node_p.account_id
-                if mgmt_id not in org_members_by_mgmt:
-                    continue
-                if not graph._could_id(
-                    node_p, "organizations:DetachPolicy", node_e
-                ) and not graph._could_id(node_p, "organizations:UpdatePolicy", node_e):
-                    continue
-                org_res = Resource(
-                    arn=f"arn:aws:organizations::{mgmt_id}:*",
-                    account_id=mgmt_id,
-                    policy=None,
-                    kind="other",
-                    any_resource=True,
+                node_ignore = node_p.account_id in cur_lifted
+                final_acc = min(cur_lift_acc, node_acc)
+                merged_steps = (
+                    _merge_lift_steps(cur_lift_steps, node_steps)
+                    if cur_lift_steps
+                    else node_steps
                 )
-                d_acc = evaluator.access(
-                    node_p,
-                    "organizations:DetachPolicy",
-                    org_res,
-                    elevated=node_e,
-                    denies_removed=node_d,
-                    boundary_removed=node_b,
-                )
-                u_acc = evaluator.access(
-                    node_p,
-                    "organizations:UpdatePolicy",
-                    org_res,
-                    elevated=node_e,
-                    denies_removed=node_d,
-                    boundary_removed=node_b,
-                )
-                if d_acc >= u_acc:
-                    lift_act = "organizations:DetachPolicy"
-                    perm_acc = d_acc
-                else:
-                    lift_act = "organizations:UpdatePolicy"
-                    perm_acc = u_acc
-                lift_acc = min(node_acc, perm_acc)
-                if lift_acc == Access.NO:
-                    continue
-                lift_steps = node_steps + (
-                    f"{graph._label(node_p)} lifts SCPs in org {mgmt_id} via {lift_act}",
-                )
-                prev_lift = best_lift_by_mgmt.get(mgmt_id)
-                if prev_lift is None or (int(lift_acc), -len(lift_steps)) > (
-                    int(prev_lift[0]),
-                    -len(prev_lift[1]),
+                fkey = (node_arn, node_e, node_d, node_b, node_ignore)
+                prev_fh = fh_map.get(fkey)
+                if prev_fh is None or (int(final_acc), -len(merged_steps)) > (
+                    int(prev_fh[0]),
+                    -len(prev_fh[1]),
                 ):
-                    best_lift_by_mgmt[mgmt_id] = (lift_acc, lift_steps)
+                    fh_map[fkey] = (final_acc, merged_steps)
 
-            for mgmt_id, (lift_acc, lift_steps) in best_lift_by_mgmt.items():
-                members = org_members_by_mgmt[mgmt_id]
-                for m_id in members:
-                    if lift_acc > lifted_from_mgmt.get(m_id, Access.NO):
-                        lifted_from_mgmt[m_id] = lift_acc
-                lifted_set = ignore_scps_accounts | frozenset(members)
-                settled_lifted = _run_dijkstra(graph, start, lifted_set)
-                for (node_arn, node_e, node_d, node_b), (acc2, steps2) in settled_lifted.items():
+            lifted_from_mgmt: dict[str, Access] = {}
+            if org_members_by_mgmt:
+                best_lift_by_mgmt: dict[str, tuple[Access, tuple[str, ...]]] = {}
+                for (node_arn, node_e, node_d, node_b), (node_acc, node_steps) in settled.items():
                     node_p = graph.by_arn[node_arn]
-                    node_ignore = node_p.account_id in lifted_set
-                    final_acc = min(lift_acc, acc2)
-                    merged_steps = _merge_lift_steps(lift_steps, steps2)
-                    fkey = (node_arn, node_e, node_d, node_b, node_ignore)
-                    prev_fh = fh_map.get(fkey)
-                    if prev_fh is None or (int(final_acc), -len(merged_steps)) > (
-                        int(prev_fh[0]),
-                        -len(prev_fh[1]),
+                    mgmt_id = node_p.account_id
+                    members = org_members_by_mgmt.get(mgmt_id)
+                    if not members or not (members - cur_lifted):
+                        continue
+                    if not graph._could_id(
+                        node_p, "organizations:DetachPolicy", node_e
+                    ) and not graph._could_id(node_p, "organizations:UpdatePolicy", node_e):
+                        continue
+                    org_res = Resource(
+                        arn=f"arn:aws:organizations::{mgmt_id}:*",
+                        account_id=mgmt_id,
+                        policy=None,
+                        kind="other",
+                        any_resource=True,
+                    )
+                    mgmt_ign = mgmt_id in cur_lifted
+                    d_acc = evaluator.access(
+                        node_p,
+                        "organizations:DetachPolicy",
+                        org_res,
+                        elevated=node_e,
+                        ignore_scps=mgmt_ign,
+                        denies_removed=node_d,
+                        boundary_removed=node_b,
+                    )
+                    u_acc = evaluator.access(
+                        node_p,
+                        "organizations:UpdatePolicy",
+                        org_res,
+                        elevated=node_e,
+                        ignore_scps=mgmt_ign,
+                        denies_removed=node_d,
+                        boundary_removed=node_b,
+                    )
+                    if d_acc >= u_acc:
+                        lift_act = "organizations:DetachPolicy"
+                        perm_acc = d_acc
+                    else:
+                        lift_act = "organizations:UpdatePolicy"
+                        perm_acc = u_acc
+                    lift_acc = min(cur_lift_acc, node_acc, perm_acc)
+                    if lift_acc == Access.NO:
+                        continue
+                    step = f"{graph._label(node_p)} lifts SCPs in org {mgmt_id} via {lift_act}"
+                    new_steps = _merge_lift_steps(
+                        cur_lift_steps,
+                        node_steps + (step,),
+                    )
+                    prev_lift = best_lift_by_mgmt.get(mgmt_id)
+                    if prev_lift is None or (int(lift_acc), -len(new_steps)) > (
+                        int(prev_lift[0]),
+                        -len(prev_lift[1]),
                     ):
-                        fh_map[fkey] = (final_acc, merged_steps)
+                        best_lift_by_mgmt[mgmt_id] = (lift_acc, new_steps)
 
-        if member_scps_accts:
-            best_leave_by_acct: dict[str, tuple[Access, tuple[str, ...]]] = {}
-            for (node_arn, node_e, node_d, node_b), (node_acc, node_steps) in settled_base.items():
-                node_p = graph.by_arn[node_arn]
-                acct_id = node_p.account_id
-                if acct_id not in member_scps_accts:
-                    continue
-                if lifted_from_mgmt.get(acct_id, Access.NO) == Access.YES:
-                    continue
-                if not graph._could_id(node_p, "organizations:LeaveOrganization", node_e):
-                    continue
-                leave_res = Resource(
-                    arn=f"arn:aws:organizations::{acct_id}:*",
-                    account_id=acct_id,
-                    policy=None,
-                    kind="other",
-                    any_resource=True,
-                )
-                perm_acc = evaluator.access(
-                    node_p,
-                    "organizations:LeaveOrganization",
-                    leave_res,
-                    elevated=node_e,
-                    denies_removed=node_d,
-                    boundary_removed=node_b,
-                )
-                leave_acc = min(node_acc, perm_acc, Access.MAYBE)
-                if leave_acc == Access.NO:
-                    continue
-                leave_steps = node_steps + (
-                    f"{graph._label(node_p)} lifts SCPs in {acct_id} via organizations:LeaveOrganization",
-                )
-                prev_leave = best_leave_by_acct.get(acct_id)
-                if prev_leave is None or -len(leave_steps) > -len(prev_leave[1]):
-                    best_leave_by_acct[acct_id] = (leave_acc, leave_steps)
+                for mgmt_id, (lift_acc, next_steps) in best_lift_by_mgmt.items():
+                    members = org_members_by_mgmt[mgmt_id]
+                    for m_id in members:
+                        if lift_acc > lifted_from_mgmt.get(m_id, Access.NO):
+                            lifted_from_mgmt[m_id] = lift_acc
+                    next_lifted = cur_lifted | frozenset(members)
+                    prev_st = best_lift_states.get(next_lifted)
+                    if prev_st is None or (int(lift_acc), -len(next_steps)) > (
+                        int(prev_st[0]),
+                        -len(prev_st[1]),
+                    ):
+                        best_lift_states[next_lifted] = (lift_acc, next_steps)
+                        lseq += 1
+                        heapq.heappush(
+                            lift_heap,
+                            (-int(lift_acc), len(next_steps), lseq, next_lifted, next_steps),
+                        )
 
-            for acct_id, (leave_acc, leave_steps) in best_leave_by_acct.items():
-                lifted_set = ignore_scps_accounts | frozenset({acct_id})
-                settled_lifted = _run_dijkstra(graph, start, lifted_set)
-                for (node_arn, node_e, node_d, node_b), (acc2, steps2) in settled_lifted.items():
+            remaining_members = member_scps_accts - cur_lifted
+            if remaining_members:
+                best_leave_by_acct: dict[str, tuple[Access, tuple[str, ...]]] = {}
+                for (node_arn, node_e, node_d, node_b), (node_acc, node_steps) in settled.items():
                     node_p = graph.by_arn[node_arn]
-                    node_ignore = node_p.account_id in lifted_set
-                    final_acc = min(leave_acc, acc2)
-                    merged_steps = _merge_lift_steps(leave_steps, steps2)
-                    fkey = (node_arn, node_e, node_d, node_b, node_ignore)
-                    prev_fh = fh_map.get(fkey)
-                    if prev_fh is None or (int(final_acc), -len(merged_steps)) > (
-                        int(prev_fh[0]),
-                        -len(prev_fh[1]),
+                    acct_id = node_p.account_id
+                    if acct_id not in remaining_members:
+                        continue
+                    if lifted_from_mgmt.get(acct_id, Access.NO) == Access.YES:
+                        continue
+                    if not graph._could_id(node_p, "organizations:LeaveOrganization", node_e):
+                        continue
+                    leave_res = Resource(
+                        arn=f"arn:aws:organizations::{acct_id}:*",
+                        account_id=acct_id,
+                        policy=None,
+                        kind="other",
+                        any_resource=True,
+                    )
+                    perm_acc = evaluator.access(
+                        node_p,
+                        "organizations:LeaveOrganization",
+                        leave_res,
+                        elevated=node_e,
+                        denies_removed=node_d,
+                        boundary_removed=node_b,
+                    )
+                    leave_acc = min(cur_lift_acc, node_acc, perm_acc, Access.MAYBE)
+                    if leave_acc == Access.NO:
+                        continue
+                    step = f"{graph._label(node_p)} lifts SCPs in {acct_id} via organizations:LeaveOrganization"
+                    new_steps = _merge_lift_steps(
+                        cur_lift_steps,
+                        node_steps + (step,),
+                    )
+                    prev_leave = best_leave_by_acct.get(acct_id)
+                    if prev_leave is None or -len(new_steps) > -len(prev_leave[1]):
+                        best_leave_by_acct[acct_id] = (leave_acc, new_steps)
+
+                for acct_id, (leave_acc, next_steps) in best_leave_by_acct.items():
+                    next_lifted = cur_lifted | frozenset({acct_id})
+                    prev_st = best_lift_states.get(next_lifted)
+                    if prev_st is None or (int(leave_acc), -len(next_steps)) > (
+                        int(prev_st[0]),
+                        -len(prev_st[1]),
                     ):
-                        fh_map[fkey] = (final_acc, merged_steps)
+                        best_lift_states[next_lifted] = (leave_acc, next_steps)
+                        lseq += 1
+                        heapq.heappush(
+                            lift_heap,
+                            (-int(leave_acc), len(next_steps), lseq, next_lifted, next_steps),
+                        )
 
         footholds = [
             Foothold(

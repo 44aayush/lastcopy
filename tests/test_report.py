@@ -86,13 +86,13 @@ def test_text_report_structure_and_empty_snapshot() -> None:
     txt = render_text(analysis, plan, color=False)
 
     assert "\x1b" not in txt
-    assert "1 of 3 data stores can be erased, backups included, with one stolen credential" in txt
+    assert "1 of 3 data stores can be erased, backups included, with one stolen credential, and 1 more might be" in txt
     assert "The access key of ci is enough: whoever holds it can erase raw-bkt, with every backup." in txt
     assert "1 store survives" in txt
     # Worst first: raw-bkt (erasable) before locked-cmk (delayed) before safe-bkt (survives)
     assert txt.index("raw-bkt") < txt.index("locked-cmk") < txt.index("safe-bkt")
     assert "One stolen credential can erase this and every backup." in txt
-    assert "Possible, but it takes at least 7 days, so you could catch it." in txt
+    assert "Possible, but it takes more than 2 days, so you could catch it." in txt
     assert "No single credential can erase every copy." in txt
     assert "1. " in txt
     assert "Then, for each copy:" in txt
@@ -100,7 +100,10 @@ def test_text_report_structure_and_empty_snapshot() -> None:
     assert "Live data can still be lost; the copy above is what you would restore from." in txt
     assert "Who can erase what:" in txt
     assert "Recommended fixes:" in txt
-    assert "Each fix was tested by re-running the analysis with it applied." in txt
+    assert (
+        "Each fix was checked by re-running the analysis as if it were fully in place. "
+        "Locks protect only after their 3-day grace period, and new backups only once the first one has completed."
+    ) in txt
     assert "Collection warnings:" in txt
     assert "Sample warning" in txt
     assert "28 Dec 2026 at 00:00 UTC" in txt
@@ -184,7 +187,7 @@ def test_html_report_csp_no_http_palette_matrix_and_details() -> None:
     assert "could, if a condition we cannot check holds" in doc
     assert "could, after a wait of days" in doc
     assert "has an active access key" in doc
-    assert "Each fix was tested by re-running the analysis with it applied." in doc
+    assert "Each fix was checked by re-running the analysis as if it were fully in place." in doc
     assert "28 Dec 2026 at 00:00 UTC" in doc
 
     # Required CSS custom properties & rules.
@@ -464,3 +467,81 @@ def test_report_warnings_banner_regions_covered_and_safe_restore_disclaimer() ->
     assert safe_json["regions"] == ["us-east-1", "eu-west-1"]
     _assert_no_banned_words(safe_txt)
     _assert_no_banned_words(safe_doc)
+
+
+def test_headlines_conditional_delayed_text_limits_and_bidi_stripping() -> None:
+    admin = user_dict("admin", ACCT1, access_keys=1, policies=[inline_policy("a", stmt("Allow", "*", "*"))])
+    cmk = key_dict("cmk1", manager="CUSTOMER", origin="AWS_KMS")
+
+    # 1. Conditional only -> "might be erased" + text says "Credentials that could erase it"
+    cond_snap = parse_snapshot(
+        snapshot_dict(
+            account_dict(
+                ACCT1,
+                principals=[admin],
+                stores=[s3_dict("cond1", versioning="Enabled", mfa_delete=True), s3_dict("cond2", versioning="Enabled", mfa_delete=True)],
+            )
+        )
+    )
+    cond_txt = render_text(analyze(cond_snap), None, color=False)
+    assert "2 of 2 data stores might be erased, backups included, with one stolen credential" in cond_txt
+    assert "Credentials that could erase it: 1 credential" in cond_txt
+
+    # 2. Delayed only -> "could be erased ... by an attacker who waits"
+    del_snap = parse_snapshot(
+        snapshot_dict(
+            account_dict(
+                ACCT1,
+                principals=[admin],
+                keys=[cmk],
+                stores=[
+                    s3_dict(
+                        "del1",
+                        versioning="Enabled",
+                        object_lock={"mode": "COMPLIANCE", "days": 30, "all_locked_until": "2027-12-28T00:00:00Z"},
+                        kms_key_arn=cmk["arn"],
+                    )
+                ],
+            )
+        )
+    )
+    del_txt = render_text(analyze(del_snap), None, color=False)
+    assert "1 of 1 data store could be erased, backups included, by an attacker who waits" in del_txt
+    assert "It does bind the root user of member accounts" in del_txt
+    assert "It does bind the root user of member accounts" in render_html(analyze(del_snap), None)
+
+    # 3. Text report states how many credentials are not listed (> 12 threatening)
+    many_admins = [
+        user_dict(f"u-{i:02d}", ACCT1, policies=[inline_policy("p", stmt("Allow", "*", "*"))])
+        for i in range(15)
+    ]
+    many_txt = render_text(
+        analyze(parse_snapshot(snapshot_dict(account_dict(ACCT1, principals=many_admins, stores=[s3_dict("b")])))),
+        None,
+        color=False,
+    )
+    assert "Showing top 12 of 15 credentials (3 not shown)." in many_txt
+
+    # 4. Bidirectional control chars stripped in text & HTML, preserved in JSON
+    bidi = "\u202e\u2066\u200f\u200e\u202a\u2069"
+    bidi_snap = parse_snapshot(
+        snapshot_dict(
+            account_dict(
+                ACCT1,
+                principals=[user_dict(f"bob{bidi}", ACCT1, policies=[inline_policy("a", stmt("Allow", "*", "*"))])],
+                stores=[s3_dict(f"bkt{bidi}", arn=f"arn:aws:s3:::bkt{bidi}")],
+            ),
+            warnings=[f"warn{bidi}"],
+            regions=[f"us-east-1{bidi}"],
+        )
+    )
+    bidi_an = analyze(bidi_snap)
+    bidi_txt = render_text(bidi_an, None, color=False)
+    bidi_html = render_html(bidi_an, None)
+    bidi_json = render_json(bidi_an, None)
+    for ch in bidi:
+        assert ch not in bidi_txt
+        assert ch not in bidi_html
+        assert ch in json.loads(bidi_json)["warnings"][0]
+    _assert_no_banned_words(bidi_txt)
+    _assert_no_banned_words(bidi_html)

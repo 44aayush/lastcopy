@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Sequence
 import copy
 from dataclasses import dataclass
@@ -86,20 +85,13 @@ def _arn_region(arn: str) -> str:
     return ""
 
 
-def _account_s3_region(acct: Account) -> str:
-    counts: Counter[str] = Counter()
-    for store in acct.stores:
-        reg = _arn_region(store.arn)
-        if reg:
-            counts[reg] += 1
-    if not counts:
-        return "us-east-1"
-    return min(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0]
-
-
-def _store_region(store: Store, s3_region: str) -> str:
+def _store_region(store: Store, snap: Snapshot) -> str:
     if isinstance(store, S3Store):
-        return s3_region
+        if store.region:
+            return store.region
+        if len(snap.regions) == 1:
+            return snap.regions[0]
+        return "<REGION>"
     return _arn_region(store.arn) or "us-east-1"
 
 
@@ -164,7 +156,6 @@ def _apply_lock_vault(snap: Snapshot, account_id: str, vault_arn: str) -> None:
         if vault.arn == vault_arn:
             vault.locked = True
             vault.lock_date = snap.collected_at - timedelta(days=1)
-            vault.min_retention_days = max(vault.min_retention_days or 0, 30)
             return
 
 
@@ -183,8 +174,7 @@ def _apply_new_backup_vault(
         return
 
     if region is None:
-        s3_reg = _account_s3_region(acct)
-        region = _store_region(targets[0], s3_reg)
+        region = _store_region(targets[0], snap)
 
     aws_key_arn = f"arn:aws:kms:{region}:{account_id}:key/lastcopy-aws-backup"
     need_aws_key = any(t.type not in ("rds", "ebs") for t in targets)
@@ -244,28 +234,38 @@ def _apply_new_backup_vault(
     )
 
 
-def _apply_scp_deny_kms(snap: Snapshot, account_id: str) -> None:
-    acct = _find_account(snap, account_id)
-    scp_doc = {
-        "Version": "2012-10-17",
-        "Statement": [
-            {"Sid": "AllowAll", "Effect": "Allow", "Action": "*", "Resource": "*"},
-            {
-                "Sid": "DenyKmsKeyDeletion",
-                "Effect": "Deny",
-                "Action": [
-                    "kms:ScheduleKeyDeletion",
-                    "kms:DeleteImportedKeyMaterial",
-                    "organizations:LeaveOrganization",
+_SCP_DENY_DOC: dict[str, Any] = {
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Sid": "DenyKmsKeyDeletion",
+            "Effect": "Deny",
+            "Action": [
+                "kms:ScheduleKeyDeletion",
+                "kms:DeleteImportedKeyMaterial",
+                "organizations:LeaveOrganization",
+            ],
+            "Resource": "*",
+        }
+    ],
+}
+
+
+def _apply_scp_deny_kms(snap: Snapshot, account_ids: str | Sequence[str]) -> None:
+    ids = [account_ids] if isinstance(account_ids, str) else list(account_ids)
+    for account_id in ids:
+        acct = _find_account(snap, account_id)
+        deny_doc = copy.deepcopy(_SCP_DENY_DOC)
+        if not acct.scps:
+            allow_all = {
+                "Version": "2012-10-17",
+                "Statement": [
+                    {"Sid": "AllowAll", "Effect": "Allow", "Action": "*", "Resource": "*"}
                 ],
-                "Resource": "*",
-            },
-        ],
-    }
-    if acct.scps is None:
-        acct.scps = [[scp_doc]]
-    else:
-        acct.scps.append([scp_doc])
+            }
+            acct.scps = [[allow_all, deny_doc]]
+        else:
+            acct.scps[-1].append(deny_doc)
 
 
 def _store_key_arns(
@@ -337,6 +337,21 @@ def _build_candidates(
             # Vault names repeat across regions ("Default" exists in each), so the region is
             # part of both the id, which keys the score cache, and the command.
             region = vault.arn.split(":")[3]
+            q_reg = shlex.quote(region)
+            no_expiry = [rp.arn for rp in vault.recovery_points if rp.delete_at is None]
+            vault_caution = (
+                "After the 3-day grace period, compliance lock cannot be undone: existing and "
+                "future backups in this vault can then not be deleted before their own expiry; "
+                "ones without an expiry are kept, and billed, for as long as the account exists. "
+                "The lock also applies to recovery points not shown in this snapshot; try this on "
+                "a test vault first."
+            )
+            if no_expiry:
+                shown = no_expiry[:3]
+                extra = len(no_expiry) - 3
+                more_str = f" and {extra} more" if extra > 0 else ""
+                names_str = ", ".join(shown) + more_str
+                vault_caution += f" Known recovery points without an expiry: {names_str}."
             candidates.append(
                 _Candidate(
                     priority=0,
@@ -350,16 +365,16 @@ def _build_candidates(
                     ),
                     commands=(
                         (
+                            "aws backup list-recovery-points-by-backup-vault "
+                            f"--region {q_reg} --backup-vault-name {q_vault}"
+                        ),
+                        (
                             "aws backup put-backup-vault-lock-configuration "
-                            f"--region {shlex.quote(region)} --backup-vault-name {q_vault} "
-                            "--min-retention-days 30 --changeable-for-days 3"
+                            f"--region {q_reg} --backup-vault-name {q_vault} "
+                            "--changeable-for-days 3"
                         ),
                     ),
-                    caution=(
-                        "Compliance vault lock cannot be undone after the 3-day grace period, "
-                        "storage is billed until each recovery point expires, and you should "
-                        "try this on a test resource first."
-                    ),
+                    caution=vault_caution,
                     affects_reach=False,
                     affected_stores=frozenset(rp_store_arns),
                     apply_fn=lambda s, aid=acct.account_id, varn=vault.arn: _apply_lock_vault(
@@ -368,85 +383,94 @@ def _build_candidates(
                 )
             )
 
-    # 2. SCP denying KMS key deletion (only for org_member: true and non-surviving stores using a CMK).
+    # 2. SCP denying KMS key deletion (only for org_member: true; one fix per organisation).
+    org_scp_groups: dict[str, tuple[str | None, list[str], set[str]]] = {}
     for acct in snap.accounts:
         if acct.org_member is not True:
             continue
         cust_key_arns = {k.arn for k in acct.keys if k.manager == "CUSTOMER"}
         if not cust_key_arns:
             continue
-        scp_affected: set[str] = set()
+        acct_affected: set[str] = set()
         for sr in current.stores:
             if sr.verdict == "survives":
                 continue
             if _store_key_arns(sr.store, s3_by_arn, rps_by_resource) & cust_key_arns:
-                scp_affected.add(sr.store.arn)
-        if not scp_affected:
+                acct_affected.add(sr.store.arn)
+        if not acct_affected:
             continue
+        gkey = (
+            f"org:{acct.management_account_id}"
+            if acct.management_account_id
+            else f"acct:{acct.account_id}"
+        )
+        if gkey not in org_scp_groups:
+            org_scp_groups[gkey] = (acct.management_account_id, [acct.account_id], set(acct_affected))
+        else:
+            _, aids, aff = org_scp_groups[gkey]
+            aids.append(acct.account_id)
+            aff.update(acct_affected)
 
-        scp_doc = json.dumps(
-            {
-                "Version": "2012-10-17",
-                "Statement": [
-                    {"Sid": "AllowAll", "Effect": "Allow", "Action": "*", "Resource": "*"},
-                    {
-                        "Sid": "DenyKmsKeyDeletion",
-                        "Effect": "Deny",
-                        "Action": [
-                            "kms:ScheduleKeyDeletion",
-                            "kms:DeleteImportedKeyMaterial",
-                            "organizations:LeaveOrganization",
-                        ],
-                        "Resource": "*",
-                    },
-                ],
-            },
-            separators=(",", ":"),
+    if org_scp_groups:
+        scp_doc = json.dumps(_SCP_DENY_DOC, separators=(",", ":"))
+        create_scp_cmd = (
+            "aws organizations create-policy "
+            "--name lastcopy-deny-kms-deletion "
+            "--type SERVICE_CONTROL_POLICY "
+            "--description 'Block KMS key deletion' "
+            f"--content {shlex.quote(scp_doc)}"
         )
-        candidates.append(
-            _Candidate(
-                priority=1,
-                fix_id=f"scp-deny-kms:{acct.account_id}",
-                cache_tag="",
-                title=f"Attach SCP denying KMS key deletion in account {acct.account_id}",
-                why=(
-                    "Even immutable backups become unreadable if their customer-managed "
-                    "KMS key is deleted; an SCP blocks key deletion across IAM principals."
-                ),
-                commands=(
-                    (
-                        "aws organizations create-policy "
-                        "--name lastcopy-deny-kms-deletion "
-                        "--type SERVICE_CONTROL_POLICY "
-                        "--description 'Block KMS key deletion' "
-                        f"--content {shlex.quote(scp_doc)}"
+        for mgmt_id, acct_ids, scp_affected in org_scp_groups.values():
+            sorted_ids = tuple(sorted(acct_ids))
+            attach_cmds = [
+                (
+                    "aws organizations attach-policy "
+                    f"--policy-id {shlex.quote('<SCP_POLICY_ID>')} "
+                    f"--target-id {shlex.quote(aid)}"
+                )
+                for aid in sorted_ids
+            ]
+            if len(sorted_ids) == 1:
+                scp_title = f"Attach SCP denying KMS key deletion in account {sorted_ids[0]}"
+            else:
+                org_lbl = mgmt_id or sorted_ids[0]
+                scp_title = (
+                    f"Attach SCP denying KMS key deletion across {len(sorted_ids)} "
+                    f"accounts in organisation {org_lbl}"
+                )
+            fix_suffix = mgmt_id if (mgmt_id is not None) else sorted_ids[0]
+            candidates.append(
+                _Candidate(
+                    priority=1,
+                    fix_id=f"scp-deny-kms:{fix_suffix}",
+                    cache_tag="",
+                    title=scp_title,
+                    why=(
+                        "Even immutable backups become unreadable if their customer-managed "
+                        "KMS key is deleted; a Deny-only SCP blocks key deletion across IAM "
+                        "users, roles, and member account root users."
                     ),
-                    (
-                        "aws organizations attach-policy "
-                        f"--policy-id {shlex.quote('<SCP_POLICY_ID>')} "
-                        f"--target-id {shlex.quote(acct.account_id)}"
+                    commands=(create_scp_cmd, *attach_cmds),
+                    caution=(
+                        "Run this from the management account with SCPs enabled. An SCP does "
+                        "not bind the management account, though it does bind member account "
+                        "root users. Verify no key-decommissioning automation relies on these "
+                        "actions and test on a non-production account first."
                     ),
-                ),
-                caution=(
-                    "An SCP does not bind the AWS Organizations management account or the "
-                    "account root user; verify no key-decommissioning automation relies on "
-                    "these actions and test on a non-production account first."
-                ),
-                affects_reach=True,
-                affected_stores=frozenset(scp_affected),
-                apply_fn=lambda s, aid=acct.account_id: _apply_scp_deny_kms(s, aid),
+                    affects_reach=True,
+                    affected_stores=frozenset(scp_affected),
+                    apply_fn=lambda s, aids=sorted_ids: _apply_scp_deny_kms(s, aids),
+                )
             )
-        )
 
     # 3. One shared compliance-locked vault per (account, region) covering all stores that improve.
     for acct in snap.accounts:
-        s3_region = _account_s3_region(acct)
         stores_by_region: dict[str, list[Store]] = {}
         for store in acct.stores:
             sr = current_by_arn.get(store.arn)
             if sr is None or sr.verdict == "survives":
                 continue
-            reg = _store_region(store, s3_region)
+            reg = _store_region(store, snap)
             stores_by_region.setdefault(reg, []).append(store)
 
         for region in sorted(stores_by_region):
@@ -564,15 +588,26 @@ def _build_candidates(
                     f"compliance-locked vault in {region}"
                 )
             caution = (
-                "Compliance vault lock cannot be undone after the 3-day grace period, "
-                "backup storage is billed until recovery points expire, and you should "
-                "try this on a test resource first."
+                "Compliance vault lock protects backups only after the 3-day grace period "
+                "and cannot be undone after that; new backups do not protect against deletion "
+                "until the first backup completes. Storage is billed until recovery points "
+                "expire, and you should try this on a test resource first. "
+                "Use an IAM role with AWSBackupServiceRolePolicyForBackup"
             )
             if has_s3:
-                caution += (
-                    " A bucket's backup vault must be in the bucket's own region "
-                    "(S3 ARNs carry no region, so verify each bucket's region first)."
-                )
+                caution += " and AWSBackupServiceRolePolicyForS3Backup."
+                if region == "<REGION>":
+                    caution += (
+                        " Replace <REGION> with each bucket's own region before running "
+                        "these commands."
+                    )
+                else:
+                    caution += (
+                        " A bucket's backup vault must be in the bucket's own region "
+                        "(S3 ARNs carry no region, so verify each bucket's region first)."
+                    )
+            else:
+                caution += "."
 
             affected_frozen = frozenset(affected)
             # Only use precomputed delta/changes when no extra non-surviving S3 replicator needs evaluation.

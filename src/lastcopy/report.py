@@ -24,9 +24,20 @@ _VERDICT_ORDER: dict[str, int] = {
 _VERDICT_SENTENCES: dict[str, str] = {
     "erasable": "One stolen credential can erase this and every backup.",
     "conditional": "Possible if a condition we cannot check holds.",
-    "delayed": "Possible, but it takes at least 7 days, so you could catch it.",
+    "delayed": "Possible, but it takes more than 2 days, so you could catch it.",
     "survives": "No single credential can erase every copy.",
 }
+
+_LIMIT_NOTES: tuple[str, ...] = (
+    "An SCP does not bind the AWS Organizations management account. It does bind the root user of member accounts, but root credentials are otherwise not analysed.",
+    "A compliance lock can be removed during its 3-day grace period. After that, closing the AWS account deletes contents after 90 days unless reopened within that time.",
+    "Only the commercial AWS partition is supported.",
+    "S3 Object Lock default retention covers only objects written after it was set; existing objects need S3 Batch Operations.",
+    "Pass-role and code-hijack routes cover the supported AWS services, not every AWS service.",
+    "Analysis assumes setting RDS automated backup retention to 0 deletes existing automated backups.",
+    "The tool cannot show that a backup restores. Test restores regularly.",
+    "A snapshot describes one moment in time, and only the regions listed in it.",
+)
 
 _LEGEND_ITEMS: tuple[tuple[str, str], ...] = (
     ("erasable", "can erase it and every backup now"),
@@ -52,8 +63,8 @@ _ANSI_BOLD = "\x1b[1m"
 _ANSI_DIM = "\x1b[2m"
 _ANSI_RESET = "\x1b[0m"
 
-# Strip C0 (0x00-0x1F, includes ESC 0x1B), DEL (0x7F), and C1 (0x80-0x9F).
-_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# Strip C0 (0x00-0x1F, includes ESC 0x1B), DEL (0x7F), C1 (0x80-0x9F), and bidi controls.
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 _ARN_RE = re.compile(r"arn:aws:[^\s,;)\]]+")
 
 _STEP_PATTERNS: tuple[tuple[re.Pattern[str], Any], ...] = (
@@ -191,10 +202,32 @@ def _headline(analysis: Analysis) -> str:
     total = len(analysis.stores)
     if total == 0:
         return "No data stores were analysed."
-    erasable = analysis.counts()["erasable"]
+    counts = analysis.counts()
+    erasable = counts["erasable"]
+    conditional = counts["conditional"]
+    delayed = counts["delayed"]
+    more = conditional + delayed
     noun = "data store" if total == 1 else "data stores"
+    if erasable > 0:
+        base = (
+            f"{erasable} of {total} {noun} can be erased, "
+            "backups included, with one stolen credential"
+        )
+        if more > 0:
+            return f"{base}, and {more} more might be"
+        return base
+    if conditional > 0:
+        return (
+            f"{more} of {total} {noun} might be erased, "
+            "backups included, with one stolen credential"
+        )
+    if delayed > 0:
+        return (
+            f"{delayed} of {total} {noun} could be erased, "
+            "backups included, by an attacker who waits"
+        )
     return (
-        f"{erasable} of {total} {noun} can be erased, "
+        f"0 of {total} {noun} can be erased, "
         "backups included, with one stolen credential"
     )
 
@@ -724,8 +757,9 @@ def render_text(analysis: Analysis, plan: Plan | None = None, *, color: bool = F
                 ordered = _sorted_threats(sr.threats, principals)
                 primary = ordered[0]
                 others = ordered[1:]
+                cred_verb = "can" if sr.verdict == "erasable" else "could"
                 lines.append(
-                    f"  Credentials that can erase it: {_plural(len(ordered), 'credential')}"
+                    f"  Credentials that {cred_verb} erase it: {_plural(len(ordered), 'credential')}"
                 )
                 p_obj = principals.get(primary.principal_arn)
                 subj = _credential_subject(primary.principal_name, primary.principal_arn, p_obj)
@@ -761,6 +795,7 @@ def render_text(analysis: Analysis, plan: Plan | None = None, *, color: bool = F
         lines.append("")
 
     threatening_creds = [c for c in cred_rows if c["any_threat"] > 0]
+    hidden_threatening = max(0, len(threatening_creds) - 12)
     omitted_safe = len(cred_rows) - len(threatening_creds)
     lines.append("Who can erase what:")
     if threatening_creds:
@@ -770,17 +805,29 @@ def render_text(analysis: Analysis, plan: Plan | None = None, *, color: bool = F
                 f"* {_clean(row['name'])}{key_note}: can erase {row['erasable']} "
                 f"(+{row['conditional']} conditional, +{row['delayed']} delayed)"
             )
+        if hidden_threatening > 0:
+            lines.append(
+                f"  Showing top 12 of {len(threatening_creds)} credentials ({hidden_threatening} not shown)."
+            )
         if omitted_safe > 0:
             lines.append(
                 f"  {_plural(omitted_safe, 'other credential')} cannot erase any store (omitted)."
             )
     else:
-        lines.append("* None of the analysed credentials can erase a store.")
+        lines.append(
+            f"* None of the {_plural(len(cred_rows), 'analysed credential')} can erase a store."
+            if cred_rows
+            else "* None of the analysed credentials can erase a store."
+        )
     lines.append("")
 
     if plan is not None:
         lines.append("Recommended fixes:")
-        lines.append("Each fix was tested by re-running the analysis with it applied.")
+        lines.append(
+            "Each fix was checked by re-running the analysis as if it were fully in place. "
+            "Locks protect only after their 3-day grace period, and new backups only once the "
+            "first one has completed."
+        )
         fc = plan.final_counts
         lines.append(
             f"End state: {fc['erasable']} erasable, "
@@ -811,7 +858,8 @@ def render_text(analysis: Analysis, plan: Plan | None = None, *, color: bool = F
     )
     lines.append("Limits and warnings:")
     lines.append(f"* Regions covered: {regions_str}")
-    lines.append("* The tool cannot show that a backup restores. Test restores regularly.")
+    for limit_note in _LIMIT_NOTES:
+        lines.append(f"* {limit_note}")
     if analysis.snapshot.warnings:
         lines.append("Collection warnings:")
         for w in analysis.snapshot.warnings:
@@ -1383,8 +1431,9 @@ def render_html(analysis: Analysis, plan: Plan | None = None) -> str:
             f"{fc['delayed']} delayed, {_stores_survive_phrase(fc['survives'])}"
         )
         parts.append(
-            "<p>Each fix was tested by re-running the analysis with it applied. "
-            f"End state: {_h(end_state)}.</p>"
+            "<p>Each fix was checked by re-running the analysis as if it were fully in place. "
+            "Locks protect only after their 3-day grace period, and new backups only once the "
+            f"first one has completed. End state: {_h(end_state)}.</p>"
         )
         if plan.fixes:
             for idx, fix in enumerate(plan.fixes, start=1):
@@ -1417,19 +1466,14 @@ def render_html(analysis: Analysis, plan: Plan | None = None) -> str:
         if analysis.snapshot.regions
         else "not recorded"
     )
+    regions_line = _h(f"Regions covered: {regions_str}")
     parts.append("<section>")
     parts.append("<h2>Limits and warnings</h2>")
     parts.append('<div class="card"><ul>')
     for w in analysis.snapshot.warnings:
         parts.append(f"<li>Warning: {_h(w)}</li>")
-    parts.append(f"<li>{_h(f'Regions covered: {regions_str}')}</li>")
-    for limit_note in (
-        "An SCP does not bind the AWS Organizations management account, and nothing but immutability binds the account root user.",
-        "S3 Object Lock default retention covers only objects written after it was set; existing objects need S3 Batch Operations.",
-        "Analysis assumes setting RDS automated backup retention to 0 deletes existing automated backups.",
-        "The tool cannot show that a backup restores. Test restores regularly.",
-        "A snapshot describes one moment in time.",
-    ):
+    parts.append(f"<li>{regions_line}</li>")
+    for limit_note in _LIMIT_NOTES:
         parts.append(f"<li>{_h(limit_note)}</li>")
     parts.append("</ul></div>")
     parts.append("</section>")

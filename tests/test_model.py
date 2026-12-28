@@ -149,7 +149,7 @@ def test_merge_snapshots() -> None:
     s1 = parse_snapshot(
         snapshot_dict(
             account_dict(ACCT1, "a1"),
-            collected_at="2026-12-27T00:00:00Z",
+            collected_at="2026-12-28T06:00:00Z",
             warnings=["w1"],
         )
     )
@@ -366,3 +366,72 @@ def test_ebs_snapshot_arn_with_account_id_is_canonicalised() -> None:
         snapshot_dict(account_dict(ACCT1, principals=[user_dict("u", ACCT1)], stores=[vol]))
     )
     assert snap.accounts[0].stores[0].snapshots[0].arn == "arn:aws:ec2:us-east-1::snapshot/snap-1"
+
+
+def test_merge_snapshots_clears_pending_lock_date_and_warns_when_over_24h() -> None:
+    from lastcopy.engine import analyze
+
+    db = rds_dict("db1")
+    v = vault_dict(
+        "pending-v",
+        locked=True,
+        lock_date="2026-12-22T00:00:00Z",
+        recovery_points=[
+            rp_dict(
+                "rp1",
+                db["arn"],
+                created_at="2026-12-19T00:00:00Z",
+                delete_at="2027-06-01T00:00:00Z",
+            )
+        ],
+    )
+    s1 = parse_snapshot(
+        snapshot_dict(
+            account_dict(
+                ACCT1,
+                principals=[user_dict("adm", ACCT1, policies=[inline_policy("a", stmt("Allow", "*", "*"))])],
+                vaults=[v],
+                stores=[db],
+            ),
+            collected_at="2026-12-20T00:00:00Z",
+        )
+    )
+    s2 = parse_snapshot(
+        snapshot_dict(
+            account_dict(ACCT2, "other"),
+            collected_at="2026-12-25T00:00:00Z",
+        )
+    )
+    merged = merge_snapshots([s1, s2])
+    assert merged.accounts[0].vaults[0].lock_date is None
+    assert s1.accounts[0].vaults[0].lock_date is not None
+    assert len(merged.warnings) == 1
+    assert "apart" in merged.warnings[0].lower()
+
+    res = analyze(merged)
+    assert res.stores[0].verdict == "erasable"
+
+
+def test_s3_store_region_parsed_and_empty_rejected() -> None:
+    snap = parse_snapshot(
+        snapshot_dict(
+            account_dict(
+                ACCT1,
+                principals=[user_dict("u", ACCT1)],
+                stores=[s3_dict("b1", region="eu-west-1"), s3_dict("b2", region=None)],
+            )
+        )
+    )
+    assert snap.accounts[0].stores[0].region == "eu-west-1"
+    assert snap.accounts[0].stores[1].region is None
+
+    with pytest.raises(SnapshotError, match="region"):
+        parse_snapshot(
+            snapshot_dict(
+                account_dict(
+                    ACCT1,
+                    principals=[user_dict("u", ACCT1)],
+                    stores=[s3_dict("bad", region="")],
+                )
+            )
+        )

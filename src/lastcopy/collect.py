@@ -697,11 +697,13 @@ def _collect_s3(
                 bucket_region = "eu-west-1"
             else:
                 bucket_region = loc
+            store_region: str | None = bucket_region
         except (*error_types, NotImplementedError) as exc:
             warnings.append(
                 f"S3 GetBucketLocation failed for bucket {bname}: {_error_code(exc)}; using {default_region}"
             )
             bucket_region = default_region
+            store_region = None
 
         s3 = get_client("s3", bucket_region)
 
@@ -815,6 +817,7 @@ def _collect_s3(
                 "type": "s3",
                 "arn": barn,
                 "name": bname,
+                "region": store_region,
                 "kms_key_arn": kms_key_arn,
                 "versioning": versioning,
                 "mfa_delete": mfa_delete,

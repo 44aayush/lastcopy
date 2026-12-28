@@ -28,6 +28,7 @@ from tests.builders import (
     ebs_dict,
     inline_policy,
     key_dict,
+    policy_doc,
     rds_dict,
     rp_dict,
     s3_dict,
@@ -56,7 +57,12 @@ def _apply_fix_independently(snap, fix: Fix) -> None:
         )
         _apply_lock_vault(snap, acct_id, vault_arn)
     elif kind == "scp-deny-kms":
-        _apply_scp_deny_kms(snap, rest)
+        target_ids = []
+        for cmd in fix.commands:
+            if "attach-policy" in cmd:
+                tokens = shlex.split(cmd)
+                target_ids.append(tokens[tokens.index("--target-id") + 1])
+        _apply_scp_deny_kms(snap, target_ids or [rest])
     elif kind == "backup-vault":
         acct_id, region = rest.split(":", 1)
         create_cmd = next(
@@ -194,18 +200,24 @@ def test_compliance_lock_cautions_and_vault_lock_command() -> None:
     plan = plan_fixes(analyze(parse_snapshot(raw)))
     vault_fix = next(f for f in plan.fixes if f.id.startswith("lock-vault:"))
     assert vault_fix.commands == (
+        "aws backup list-recovery-points-by-backup-vault --region us-east-1 --backup-vault-name clinic-vault",
         "aws backup put-backup-vault-lock-configuration "
         "--region us-east-1 --backup-vault-name clinic-vault "
-        "--min-retention-days 30 --changeable-for-days 3",
+        "--changeable-for-days 3",
     )
+    assert "--min-retention-days" not in vault_fix.commands[1]
     assert "grace period" in vault_fix.caution.lower()
     assert "billed" in vault_fix.caution.lower()
+    assert "as long as the account exists" in vault_fix.caution.lower()
     assert "test" in vault_fix.caution.lower()
 
     s3_fix = next(f for f in plan.fixes if f.id == f"backup-vault:{ACCT1}:us-east-1")
     assert s3_fix.commands[0].startswith("aws s3api put-bucket-versioning ")
     assert "grace period" in s3_fix.caution.lower()
     assert "billed" in s3_fix.caution.lower()
+    assert "completes" in s3_fix.caution.lower()
+    assert "AWSBackupServiceRolePolicyForBackup" in s3_fix.caution
+    assert "AWSBackupServiceRolePolicyForS3Backup" in s3_fix.caution
     assert "test" in s3_fix.caution.lower()
     assert "bucket's own region" in s3_fix.caution.lower()
 
@@ -311,8 +323,8 @@ def test_shared_vault_covers_25_stores_skips_unimprovable_and_infers_s3_region()
                 arn=f"arn:aws:rds:eu-west-1:{ACCT1}:db:db-{i}",
             )
         )
-    stores.append(s3_dict("bkt-a"))
-    stores.append(s3_dict("bkt-b"))
+    stores.append(s3_dict("bkt-a", region=None))
+    stores.append(s3_dict("bkt-b", region=None))
 
     raw = snapshot_dict(
         account_dict(
@@ -322,7 +334,8 @@ def test_shared_vault_covers_25_stores_skips_unimprovable_and_infers_s3_region()
             keys=[cmk],
             vaults=[existing_locked],
             stores=stores,
-        )
+        ),
+        regions=["eu-west-1"],
     )
     plan = plan_fixes(analyze(parse_snapshot(raw)))
     # 25 improvable stores (23 RDS + 2 S3) in eu-west-1 share 1 fix; vol-cmk-locked is left out.
@@ -540,3 +553,136 @@ def test_scp_fix_blocks_leave_organization() -> None:
     scp_fix = next(f for f in plan.fixes if f.id.startswith("scp-deny-kms:"))
     assert "organizations:LeaveOrganization" in scp_fix.commands[0]
     assert plan.final_counts == {"erasable": 0, "conditional": 0, "delayed": 0, "survives": 1}
+
+
+def test_scp_fix_deny_only_preserves_allow_list_and_groups_org_accounts() -> None:
+    mgmt_id = "333333333333"
+    cmk1 = key_dict("cmk1", ACCT1, manager="CUSTOMER", origin="AWS_KMS")
+    cmk2 = key_dict("cmk2", ACCT2, manager="CUSTOMER", origin="AWS_KMS")
+    allow_list_scp = [[policy_doc(stmt("Allow", ["s3:*", "kms:*"], "*"))]]
+
+    raw = snapshot_dict(
+        account_dict(
+            ACCT1,
+            "prod",
+            org_member=True,
+            management_account_id=mgmt_id,
+            scps=allow_list_scp,
+            principals=[_admin_user()],
+            keys=[cmk1],
+            stores=[
+                s3_dict(
+                    "b1",
+                    versioning="Enabled",
+                    object_lock={
+                        "mode": "COMPLIANCE",
+                        "days": 30,
+                        "all_locked_until": "2027-01-27T00:00:00Z",
+                    },
+                    kms_key_arn=cmk1["arn"],
+                ),
+                dynamo_dict("ddb1", pitr=True),
+            ],
+        ),
+        account_dict(
+            ACCT2,
+            "dr",
+            org_member=True,
+            management_account_id=mgmt_id,
+            principals=[user_dict("adm2", ACCT2, policies=[inline_policy("a", stmt("Allow", "*", "*"))])],
+            keys=[cmk2],
+            stores=[
+                s3_dict(
+                    "b2",
+                    versioning="Enabled",
+                    object_lock={
+                        "mode": "COMPLIANCE",
+                        "days": 30,
+                        "all_locked_until": "2027-01-27T00:00:00Z",
+                    },
+                    kms_key_arn=cmk2["arn"],
+                )
+            ],
+        ),
+    )
+    snap = parse_snapshot(raw)
+    plan = plan_fixes(analyze(snap))
+
+    scp_fixes = [f for f in plan.fixes if f.id.startswith("scp-deny-kms:")]
+    assert len(scp_fixes) == 1
+    scp_fix = scp_fixes[0]
+    create_tokens = shlex.split(scp_fix.commands[0])
+    doc_str = create_tokens[create_tokens.index("--content") + 1]
+    assert '"Allow"' not in doc_str
+    doc = json.loads(doc_str)
+    assert [s["Effect"] for s in doc["Statement"]] == ["Deny"]
+    attach_cmds = [c for c in scp_fix.commands if "attach-policy" in c]
+    assert len(attach_cmds) == 2
+    assert "does not bind the management account" in scp_fix.caution.lower()
+    assert "member account root" in scp_fix.caution.lower()
+
+    # Applying the SCP fix preserves ddb1's allow-list protection (does not become erasable).
+    _apply_scp_deny_kms(snap, [ACCT1, ACCT2])
+    after_res = analyze(snap)
+    by_name = {sr.store.name: sr for sr in after_res.stores}
+    assert by_name["b1"].verdict == "survives"
+    assert by_name["b2"].verdict == "survives"
+    assert by_name["ddb1"].verdict == "survives"
+
+
+def test_lock_vault_caution_names_no_expiry_points_and_keeps_min_retention_none() -> None:
+    db = rds_dict("db1")
+    rps = [rp_dict(f"rp-{i}", db["arn"], delete_at=None) for i in range(5)]
+    raw = snapshot_dict(
+        account_dict(
+            ACCT1,
+            principals=[_admin_user()],
+            vaults=[vault_dict("no-exp-v", recovery_points=rps)],
+            stores=[db],
+        )
+    )
+    snap = parse_snapshot(raw)
+    plan = plan_fixes(analyze(snap))
+    vf = next(f for f in plan.fixes if f.id.startswith("lock-vault:"))
+    assert "existing and future backups" in vf.caution.lower()
+    assert "as long as the account exists" in vf.caution.lower()
+    assert "rp-0" in vf.caution and "rp-1" in vf.caution and "rp-2" in vf.caution
+    assert "and 2 more" in vf.caution
+    assert "rp-3" not in vf.caution
+
+    _apply_lock_vault(snap, ACCT1, snap.accounts[0].vaults[0].arn)
+    assert snap.accounts[0].vaults[0].min_retention_days is None
+
+
+def test_s3_new_vault_region_rules_and_placeholder() -> None:
+    # 1. Explicit bucket region
+    s_reg = parse_snapshot(
+        snapshot_dict(
+            account_dict(ACCT1, principals=[_admin_user()], stores=[s3_dict("b1", region="eu-west-2")]),
+            regions=["us-east-1", "eu-west-2"],
+        )
+    )
+    p1 = plan_fixes(analyze(s_reg))
+    assert p1.fixes[0].id == f"backup-vault:{ACCT1}:eu-west-2"
+
+    # 2. Missing bucket region, single regions entry -> uses that entry
+    s_one = parse_snapshot(
+        snapshot_dict(
+            account_dict(ACCT1, principals=[_admin_user()], stores=[s3_dict("b2", region=None)]),
+            regions=["ap-southeast-1"],
+        )
+    )
+    p2 = plan_fixes(analyze(s_one))
+    assert p2.fixes[0].id == f"backup-vault:{ACCT1}:ap-southeast-1"
+
+    # 3. Missing bucket region, multiple/empty regions -> <REGION> placeholder
+    s_multi = parse_snapshot(
+        snapshot_dict(
+            account_dict(ACCT1, principals=[_admin_user()], stores=[s3_dict("b3", region=None)]),
+            regions=["us-east-1", "eu-west-1"],
+        )
+    )
+    p3 = plan_fixes(analyze(s_multi))
+    assert p3.fixes[0].id == f"backup-vault:{ACCT1}:<REGION>"
+    assert "--region '<REGION>'" in p3.fixes[0].commands[1]
+    assert "<REGION>" in p3.fixes[0].caution

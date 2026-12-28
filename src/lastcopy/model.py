@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from typing import Any
 
@@ -117,6 +117,7 @@ class S3Store:
     object_lock: ObjectLock | None = None
     policy: dict[str, Any] | None = None
     replicates_to: list[S3Replica] = field(default_factory=list)
+    region: str | None = None
     type: str = "s3"
 
 
@@ -523,6 +524,9 @@ def _parse_vault(raw: Any, path: str, account_id: str) -> Vault:
 
 
 def _parse_s3_store(d: dict[str, Any], path: str, arn: str, name: str, account_id: str, kms: str | None) -> S3Store:
+    region = _opt_str(d.get("region"), f"{path}.region")
+    if region == "":
+        raise SnapshotError(f"{path}.region: expected non-empty string or null")
     versioning = _req_str(d.get("versioning", "Off"), f"{path}.versioning")
     if versioning not in ("Enabled", "Suspended", "Off"):
         raise SnapshotError(
@@ -563,6 +567,7 @@ def _parse_s3_store(d: dict[str, Any], path: str, arn: str, name: str, account_i
         object_lock=object_lock,
         policy=policy,
         replicates_to=replicates_to,
+        region=region,
     )
 
 
@@ -803,11 +808,48 @@ def merge_snapshots(snapshots: list[Snapshot]) -> Snapshot:
             if acct.account_id in seen_accounts:
                 raise SnapshotError(f"merge_snapshots: duplicate account_id {acct.account_id!r}")
             seen_accounts.add(acct.account_id)
-            accounts.append(acct)
-    collected_at = max(s.collected_at for s in snapshots)
+            normalized_vaults = [
+                Vault(
+                    arn=v.arn,
+                    name=v.name,
+                    account_id=v.account_id,
+                    locked=v.locked,
+                    lock_date=(
+                        None
+                        if (v.locked and v.lock_date is not None and v.lock_date > snap.collected_at)
+                        else v.lock_date
+                    ),
+                    min_retention_days=v.min_retention_days,
+                    policy=v.policy,
+                    recovery_points=list(v.recovery_points),
+                )
+                for v in acct.vaults
+            ]
+            accounts.append(
+                Account(
+                    account_id=acct.account_id,
+                    name=acct.name,
+                    org_member=acct.org_member,
+                    management_account_id=acct.management_account_id,
+                    scps=acct.scps,
+                    principals=acct.principals,
+                    keys=acct.keys,
+                    vaults=normalized_vaults,
+                    stores=acct.stores,
+                )
+            )
+    min_dt = min(s.collected_at for s in snapshots)
+    max_dt = max(s.collected_at for s in snapshots)
+    if len(snapshots) > 1 and (max_dt - min_dt) > timedelta(hours=24):
+        diff = max_dt - min_dt
+        hours = int(diff.total_seconds() // 3600)
+        warnings.append(
+            f"Merged snapshots were collected {hours}h apart "
+            f"({min_dt.isoformat()} to {max_dt.isoformat()}); using {max_dt.isoformat()}"
+        )
     return Snapshot(
         schema_version=1,
-        collected_at=collected_at,
+        collected_at=max_dt,
         warnings=warnings,
         regions=regions,
         accounts=accounts,

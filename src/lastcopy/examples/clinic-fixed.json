@@ -19,7 +19,12 @@
                 "Effect": "Allow",
                 "Action": "*",
                 "Resource": "*"
-              },
+              }
+            ]
+          },
+          {
+            "Version": "2012-10-17",
+            "Statement": [
               {
                 "Sid": "DenyKmsKeyDeletion",
                 "Effect": "Deny",
@@ -370,7 +375,7 @@
           "name": "clinic-vault",
           "locked": true,
           "lock_date": "2026-12-27T00:00:00Z",
-          "min_retention_days": 30,
+          "min_retention_days": null,
           "policy": null,
           "recovery_points": [
             {
@@ -444,6 +449,7 @@
           "type": "s3",
           "arn": "arn:aws:s3:::xray-images",
           "name": "xray-images",
+          "region": "us-east-1",
           "kms_key_arn": "arn:aws:kms:us-east-1:111111111111:key/clinic-xray-cmk",
           "versioning": "Enabled",
           "mfa_delete": false,
@@ -459,6 +465,7 @@
           "type": "s3",
           "arn": "arn:aws:s3:::donor-archive",
           "name": "donor-archive",
+          "region": "us-east-1",
           "kms_key_arn": null,
           "versioning": "Enabled",
           "mfa_delete": false,
@@ -474,6 +481,7 @@
           "type": "s3",
           "arn": "arn:aws:s3:::website-assets",
           "name": "website-assets",
+          "region": "us-east-1",
           "kms_key_arn": null,
           "versioning": "Enabled",
           "mfa_delete": false,

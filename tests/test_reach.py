@@ -599,3 +599,122 @@ def test_leave_organization_lifts_member_scps_at_maybe() -> None:
     assert (u["arn"], False, True) in fhs
     assert fhs[(u["arn"], False, True)].access == Access.MAYBE
     assert any("LeaveOrganization" in s for s in fhs[(u["arn"], False, True)].steps)
+
+
+def test_put_policy_removes_inline_denies_and_set_default_version_boundary_maybe() -> None:
+    pb_arn = f"arn:aws:iam::{ACCT1}:policy/TeamBoundary"
+    grp_arn = f"arn:aws:iam::{ACCT1}:group/eng"
+
+    # PutUserPolicy overwrites inline Deny on user (denies_removed=True)
+    u_put_inline = user_dict(
+        "put-inline",
+        ACCT1,
+        groups=[],
+        policies=[
+            inline_policy(
+                "p",
+                stmt("Allow", ["s3:*", "iam:PutUserPolicy"], "*"),
+                stmt("Deny", "s3:DeleteObject", "*"),
+            )
+        ],
+    )
+    # PutGroupPolicy overwrites group inline Deny
+    u_put_grp = user_dict(
+        "put-grp",
+        ACCT1,
+        groups=[grp_arn],
+        policies=[
+            inline_policy("allow", stmt("Allow", ["s3:*", "iam:PutGroupPolicy"], "*")),
+            {"name": "eng/deny-pol", "arn": None, "document": policy_doc(stmt("Deny", "s3:DeleteObject", "*"))},
+        ],
+    )
+    # PutRolePolicy overwrites inline Deny on role
+    r_put_inline = role_dict(
+        "put-role",
+        ACCT1,
+        trust=trust_account(ACCT1),
+        policies=[
+            inline_policy(
+                "p",
+                stmt("Allow", ["s3:*", "iam:PutRolePolicy"], "*"),
+                stmt("Deny", "s3:DeleteObject", "*"),
+            )
+        ],
+    )
+    # SetDefaultPolicyVersion on boundary_arn gives boundary_removed at MAYBE
+    u_sdv_bnd = user_dict(
+        "sdv-bnd",
+        ACCT1,
+        policies=[inline_policy("p", stmt("Allow", "*", "*"))],
+        boundary=policy_doc(stmt("Allow", "iam:SetDefaultPolicyVersion", pb_arn)),
+        boundary_arn=pb_arn,
+    )
+
+    snap = parse_snapshot(
+        snapshot_dict(
+            account_dict(ACCT1, principals=[u_put_inline, u_put_grp, r_put_inline, u_sdv_bnd])
+        )
+    )
+    reach = compute_reach(snap, Evaluator(snap))
+
+    assert any(
+        fh.principal.arn == u_put_inline["arn"] and fh.denies_removed and fh.access == Access.YES
+        for fh in reach[u_put_inline["arn"]]
+    )
+    assert any(
+        fh.principal.arn == u_put_grp["arn"] and fh.denies_removed and fh.access == Access.YES
+        for fh in reach[u_put_grp["arn"]]
+    )
+    assert any(
+        fh.principal.arn == r_put_inline["arn"] and fh.denies_removed and fh.access == Access.YES
+        for fh in reach[r_put_inline["arn"]]
+    )
+    assert any(
+        fh.principal.arn == u_sdv_bnd["arn"] and fh.boundary_removed and fh.access == Access.MAYBE
+        for fh in reach[u_sdv_bnd["arn"]]
+    )
+
+
+def test_scp_lifts_iterate_to_fixpoint() -> None:
+    acct3 = "333333333333"
+    mgmt1 = "444444444444"
+    mgmt2 = "555555555555"
+
+    # u1 starts in ACCT1 whose SCP denies sts:AssumeRole, so u1 must LeaveOrganization (MAYBE),
+    # then assume r_m1 in mgmt1 -> DetachPolicy unlocks ACCT2 -> assume r_m2 in mgmt2 ->
+    # DetachPolicy unlocks ACCT3 -> assume r3 in ACCT3!
+    r3 = role_dict("r3", acct3, trust=trust_account(mgmt2))
+    r_m2 = role_dict(
+        "r-m2",
+        mgmt2,
+        trust=trust_account(ACCT2),
+        policies=[inline_policy("a", stmt("Allow", "*", "*"))],
+    )
+    r2 = role_dict(
+        "r2",
+        ACCT2,
+        trust=trust_account(mgmt1),
+        policies=[inline_policy("a", stmt("Allow", "*", "*"))],
+    )
+    r_m1 = role_dict(
+        "r-m1",
+        mgmt1,
+        trust=trust_account(ACCT1),
+        policies=[inline_policy("a", stmt("Allow", "*", "*"))],
+    )
+    u1 = user_dict("u1", ACCT1, policies=[inline_policy("a", stmt("Allow", "*", "*"))])
+
+    deny_assume_scp = [[policy_doc(stmt("Allow", "*", "*"), stmt("Deny", "sts:AssumeRole", "*"))]]
+    snap = parse_snapshot(
+        snapshot_dict(
+            account_dict(ACCT1, "a1", org_member=True, management_account_id=mgmt1, scps=deny_assume_scp, principals=[u1]),
+            account_dict(ACCT2, "a2", org_member=True, management_account_id=mgmt1, scps=deny_assume_scp, principals=[r2]),
+            account_dict(acct3, "a3", org_member=True, management_account_id=mgmt2, scps=deny_assume_scp, principals=[r3]),
+            account_dict(mgmt1, "m1", org_member=False, principals=[r_m1]),
+            account_dict(mgmt2, "m2", org_member=False, principals=[r_m2]),
+        )
+    )
+    reach = compute_reach(snap, Evaluator(snap))
+    fhs = _fh_full_map(reach, u1["arn"])
+    assert (r3["arn"], False, True) in fhs
+    assert fhs[(r3["arn"], False, True)].access == Access.MAYBE

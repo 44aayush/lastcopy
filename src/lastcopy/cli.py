@@ -6,14 +6,15 @@ import argparse
 from importlib import resources
 import json
 import os
+import stat
 import sys
-from typing import Sequence
+from typing import Any, Sequence
 
 from lastcopy import __version__
 from lastcopy.engine import Analysis, analyze
 from lastcopy.model import Snapshot, SnapshotError, merge_snapshots, parse_snapshot
 from lastcopy.remedy import Plan, plan_fixes
-from lastcopy.report import render_html, render_json, render_text
+from lastcopy.report import _CTRL_RE, render_html, render_json, render_text
 
 _FAIL_ON_TRIGGERS: dict[str, frozenset[str]] = {
     "never": frozenset(),
@@ -27,14 +28,46 @@ class _CliError(Exception):
     """Expected user or input error formatted as a single line on stderr."""
 
 
+def _one_line(text: str) -> str:
+    return " ".join(_CTRL_RE.sub("", text).splitlines()).strip()
+
+
+def _write_stderr_line(text: str) -> None:
+    line = text if text.endswith("\n") else text + "\n"
+    try:
+        sys.stderr.write(line)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stderr, "encoding", None) or "ascii"
+        safe = line.encode(enc, errors="replace").decode(enc, errors="replace")
+        sys.stderr.write(safe)
+
+
+def _check_no_surrogates(obj: Any) -> None:
+    stack: list[Any] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            cur.encode("utf-8")
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                if isinstance(k, str):
+                    k.encode("utf-8")
+                stack.append(v)
+        elif isinstance(cur, list):
+            stack.extend(cur)
+
+
 def _load_snapshot_file(path: str) -> Snapshot:
     try:
         with open(path, "r", encoding="utf-8") as fh:
             raw = json.load(fh)
+            _check_no_surrogates(raw)
     except OSError as exc:
         raise _CliError(f"cannot read snapshot {path!r}: {exc.strerror or exc}") from exc
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise _CliError(f"invalid JSON in {path!r}: {exc}") from exc
+    except RecursionError as exc:
+        raise _CliError(f"invalid JSON in {path!r}: JSON nesting too deep") from exc
+    except (UnicodeDecodeError, UnicodeEncodeError, json.JSONDecodeError, ValueError) as exc:
+        raise _CliError(f"invalid JSON in {path!r}: {_one_line(str(exc))}") from exc
 
     if not isinstance(raw, dict):
         raise _CliError(f"invalid snapshot in {path!r}: top-level JSON value must be an object")
@@ -85,7 +118,12 @@ def _write_output(content: str, output_path: str | None) -> None:
     text = content if content.endswith("\n") else content + "\n"
     if output_path is None:
         try:
-            sys.stdout.write(text)
+            try:
+                sys.stdout.write(text)
+            except UnicodeEncodeError:
+                enc = getattr(sys.stdout, "encoding", None) or "ascii"
+                safe_text = text.encode(enc, errors="replace").decode(enc, errors="replace")
+                sys.stdout.write(safe_text)
             sys.stdout.flush()
         except BrokenPipeError:
             devnull: int | None = None
@@ -105,10 +143,12 @@ def _write_output(content: str, output_path: str | None) -> None:
     try:
         fd = os.open(output_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            os.fchmod(fd, 0o600)
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode):
+                os.fchmod(fd, 0o600)
         except OSError:
             pass
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as fh:
             fh.write(text)
     except OSError as exc:
         raise _CliError(f"cannot write output {output_path!r}: {exc.strerror or exc}") from exc
@@ -124,6 +164,9 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
     except SnapshotError as exc:
         raise _CliError(f"cannot merge snapshots: {exc}") from exc
 
+    for warning in merged.warnings:
+        _write_stderr_line(f"warning: {_CTRL_RE.sub('', warning)}")
+
     analysis = analyze(merged, min_lock_days=args.min_lock_days)
     plan = None if args.no_fixes else plan_fixes(analysis)
     rendered = _render_output(
@@ -133,6 +176,9 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         color=_use_color(args.output),
     )
     _write_output(rendered, args.output)
+
+    if args.fail_on != "never" and not analysis.stores:
+        raise _CliError("no data stores were analysed, so --fail-on cannot pass")
 
     triggers = _FAIL_ON_TRIGGERS[args.fail_on]
     if any(sr.verdict in triggers for sr in analysis.stores):
@@ -270,5 +316,5 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         return args.func(args)
     except _CliError as exc:
-        sys.stderr.write(f"lastcopy: {exc}\n")
+        _write_stderr_line(f"lastcopy: {_one_line(str(exc))}")
         return 2

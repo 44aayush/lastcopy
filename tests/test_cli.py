@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+import io
 import json
 import os
 from pathlib import Path
@@ -139,3 +140,67 @@ def test_broken_pipe_handled(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(sys.stdout, "write", _raise_broken_pipe)
     monkeypatch.setattr(os, "dup2", lambda *_a: 0)
     assert main(["analyze", str(s1)]) == 0
+
+
+def test_fail_on_empty_stores_exits_2_and_warnings_printed_to_stderr(tmp_path: Path, capsys) -> None:
+    empty_p = tmp_path / "empty.json"
+    empty_raw = snapshot_dict(
+        account_dict(ACCT1, "empty"),
+        warnings=["KMS DescribeKey denied\u202e"],
+    )
+    empty_p.write_text(json.dumps(empty_raw), encoding="utf-8")
+
+    assert main(["analyze", str(empty_p), "--format", "json", "--fail-on", "erasable"]) == 2
+    captured = capsys.readouterr()
+    assert "no data stores were analysed, so --fail-on cannot pass" in captured.err
+    assert "warning: KMS DescribeKey denied" in captured.err
+    assert "\u202e" not in captured.err
+
+
+def test_deep_json_huge_int_and_surrogate_exit_2_single_line(tmp_path: Path, capsys) -> None:
+    deep = tmp_path / "deep.json"
+    deep.write_text("[" * 2000 + "]" * 2000, encoding="utf-8")
+    assert main(["analyze", str(deep)]) == 2
+    err = capsys.readouterr().err
+    assert len(err.strip().splitlines()) == 1
+    assert "Traceback" not in err
+
+    huge = tmp_path / "huge.json"
+    huge.write_text('{"schema_version": ' + ("1" * 10000) + "}", encoding="utf-8")
+    assert main(["analyze", str(huge)]) == 2
+    err2 = capsys.readouterr().err
+    assert len(err2.strip().splitlines()) == 1
+    assert "Traceback" not in err2
+
+    sur = tmp_path / "surrogate.json"
+    sur.write_text('{"schema_version": 1, "collected_at": "2026-12-28T00:00:00Z", "accounts": [], "warnings": ["\\ud800"]}', encoding="utf-8")
+    assert main(["analyze", str(sur)]) == 2
+    err3 = capsys.readouterr().err
+    assert len(err3.strip().splitlines()) == 1
+    assert "Traceback" not in err3
+
+
+def test_narrow_stdout_encoding_uses_replacement_and_non_regular_output_not_chmodded(
+    tmp_path: Path, monkeypatch
+) -> None:
+    s1 = _write_snapshot(tmp_path / "a1.json")
+
+    raw_buf = io.BytesIO()
+    ascii_stdout = io.TextIOWrapper(raw_buf, encoding="ascii", errors="strict")
+    monkeypatch.setattr(sys, "stdout", ascii_stdout)
+    monkeypatch.setenv("NO_COLOR", "1")
+    assert main(["analyze", str(s1)]) == 0
+    ascii_stdout.flush()
+    assert b"1 of 1 data store can be erased" in raw_buf.getvalue()
+
+    chmod_calls: list[tuple[int, int]] = []
+    real_fchmod = os.fchmod
+
+    def _rec_fchmod(fd: int, mode: int) -> None:
+        chmod_calls.append((fd, mode))
+        real_fchmod(fd, mode)
+
+    monkeypatch.setattr(os, "fchmod", _rec_fchmod)
+    devnull_rc = main(["analyze", str(s1), "-o", os.devnull])
+    assert devnull_rc == 0
+    assert chmod_calls == []
