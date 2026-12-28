@@ -59,7 +59,7 @@ Aurora clusters, EFS, FSx, Redshift; other clouds; applying fixes; data-plane da
     "stores": [ STORE, ... ] } ] }
 
 STORE is one of (all have "type", "arn", "name", "kms_key_arn": str|null):
-  s3:       "versioning": "Enabled"|"Suspended"|"Off", "mfa_delete": bool,
+  s3:       "region": str|null, "versioning": "Enabled"|"Suspended"|"Off", "mfa_delete": bool,
             "object_lock": null | {"mode": "COMPLIANCE"|"GOVERNANCE", "days": int, "all_locked_until": ISO|null},
             "policy": policy|null, "replicates_to": [ {"arn", "complete": bool} ]
   rds:      "deletion_protection": bool, "automated_backup_days": int, "automated_backup_arn": str|null,
@@ -74,7 +74,7 @@ Two fields hold facts the collector cannot see and never sets; an operator who h
 
 Rejected with `SnapshotError`: duplicate account ids; ARNs outside the commercial partition (`arn:aws:`); a policy whose statements are not objects, or whose Action, Resource or Principal values are not strings or lists of strings; a policy document over 256 KB when serialised; an empty SCP level; an account that has stores, vaults or keys but no principals (its verdicts would mean nothing); dates that cannot be represented in UTC.
 
-Missing optional fields take the *least safe* default (no lock, no protection, no versioning, `complete` false). Malformed input raises `SnapshotError` with a path such as `accounts[0].stores[2].arn`. "Now" is always `collected_at`, so results are reproducible.
+Missing optional fields take the *least safe* default (no lock, no protection, no versioning, `complete` false). Malformed input raises `SnapshotError` with a path such as `accounts[0].stores[2].arn`. "Now" is always `collected_at`, so results are reproducible. Merging several files uses the latest `collected_at`; a vault lock that was still pending when its own file was collected stays pending (its `lock_date` is dropped), and files collected more than a day apart produce a warning.
 
 ## Policy evaluation
 
@@ -120,10 +120,10 @@ Every user and role in the snapshot is a starting credential, except service-lin
 - **Hijack running code** (same account, always MAYBE, because we do not know which role the target uses): `lambda:UpdateFunctionCode` reaches roles trusting `lambda`; `ssm:SendCommand` or `ssm:StartSession` roles trusting `ec2`; `ecs:ExecuteCommand` roles trusting `ecs-tasks`; `cloudformation:UpdateStack`, `glue:UpdateJob` and `codebuild:UpdateProject` roles trusting those services.
 - **Change permissions.** Each principal Y (same account) has three independent flags that any reached principal X can set, whether or not Y itself is reached yet; they take effect when Y is reached. Flags combine, and setting one can enable the next.
   - *elevated* (allow-everything on the identity side): `iam:PutUserPolicy`/`iam:AttachUserPolicy` or `iam:PutRolePolicy`/`iam:AttachRolePolicy` on Y; `iam:PutGroupPolicy`/`iam:AttachGroupPolicy` on a group of Y (MAYBE at best if `groups` is null); `iam:AddUserToGroup` together with `iam:PutGroupPolicy`/`iam:AttachGroupPolicy` on any group, for a user Y; `iam:CreatePolicyVersion` on a customer-managed policy attached to Y. `iam:SetDefaultPolicyVersion` on such a policy, and `iam:AddUserToGroup` alone, give MAYBE.
-  - *denies removed* (Y's identity-side denies no longer count): `iam:DetachUserPolicy` + `iam:DeleteUserPolicy` or the role equivalents on Y (one of the two suffices when every policy with a matching Deny is of that kind; a group's Deny needs `iam:RemoveUserFromGroup` or the group equivalents), or `iam:CreatePolicyVersion` on every managed policy holding the Deny. If the kind is unclear, MAYBE.
-  - *boundary removed*: `iam:DeleteUserPermissionsBoundary`/`iam:DeleteRolePermissionsBoundary` or `iam:PutUserPermissionsBoundary`/`iam:PutRolePermissionsBoundary` on Y, or `iam:CreatePolicyVersion` on `boundary_arn` (MAYBE when `boundary_arn` is null).
+  - *denies removed* (Y's identity-side denies no longer count): `iam:DetachUserPolicy` + `iam:DeleteUserPolicy` or the role equivalents on Y, where `iam:PutUserPolicy`/`iam:PutRolePolicy`/`iam:PutGroupPolicy` also count for inline policies because they can overwrite them (one of the two suffices when every policy with a matching Deny is of that kind; a group's Deny needs `iam:RemoveUserFromGroup` or the group equivalents), or `iam:CreatePolicyVersion` on every managed policy holding the Deny. If the kind is unclear, MAYBE.
+  - *boundary removed*: `iam:DeleteUserPermissionsBoundary`/`iam:DeleteRolePermissionsBoundary` or `iam:PutUserPermissionsBoundary`/`iam:PutRolePermissionsBoundary` on Y, or `iam:CreatePolicyVersion` on `boundary_arn` (`iam:SetDefaultPolicyVersion` there gives MAYBE; also MAYBE when `boundary_arn` is null).
 - **Become account admin**: a synthetic principal per account ("a new admin in account A") with allow-everything, no boundary and no denies; only SCPs bind it. X gets there by creating it: `iam:CreateUser` + (`iam:AttachUserPolicy` or `iam:PutUserPolicy`) + (`iam:CreateAccessKey` or `iam:CreateLoginProfile`), or `iam:CreateRole` + (`iam:AttachRolePolicy` or `iam:PutRolePolicy`), all as any-resource checks; or by being a principal with all three flags set. Its identifier must not be a possible ARN, so that no real user can collide with it.
-- **Lift SCPs**: if the credential reaches a principal in the management account of an organisation with `organizations:DetachPolicy` or `organizations:UpdatePolicy` at level L, its reach is recomputed with the SCPs of that organisation's member accounts ignored, capped at L, and merged in. If the credential reaches `organizations:LeaveOrganization` in a member account, that account's SCPs are ignored at MAYBE.
+- **Lift SCPs**: if the credential reaches a principal in the management account of an organisation with `organizations:DetachPolicy` or `organizations:UpdatePolicy` at level L, its reach is recomputed with the SCPs of that organisation's member accounts ignored, capped at L, and merged in. If the credential reaches `organizations:LeaveOrganization` in a member account, that account's SCPs are ignored at MAYBE. Lifting one account's SCPs can expose the next lift, so repeat until nothing changes.
 
 Where a store's verdict depends on an SCP and the management account is not in the snapshot, add a note saying so.
 
@@ -168,13 +168,20 @@ A copy whose creation date is known and more than 35 days before `collected_at` 
 
 ## Fixes
 
-Candidates: compliance-lock an existing vault that holds recovery points; add a daily backup, kept 35 days, of *all stores in one account and region that it would help* into one new compliance-locked vault (for rds and ebs the recovery point keeps the source key; for s3 and dynamodb it uses an AWS-managed key; for s3, versioning must be enabled first); an SCP denying `kms:ScheduleKeyDeletion` and `kms:DeleteImportedKeyMaterial` (only for `org_member: true`, and only when some store that does not survive uses a customer-managed key). S3 Object Lock is not offered as a fix, because default retention alone cannot protect older objects. Cheaper kinds come first: lock an existing vault, then the SCP, then new backups. Within a kind, choose by total severity removed (erasable 3, conditional 2, delayed 1, survives 0). Start again from the cheapest kind after each choice, until nothing improves. Every fix carries commands to review and a caution, because compliance locks cannot be undone. Where a key risk remains and SCPs are not available, advise an alert on `ScheduleKeyDeletion`.
+A fix must never leave anyone worse off, and its text must say what the improvement depends on. Kinds, cheapest first:
+
+1. **Lock an existing vault** that holds recovery points, in compliance mode with a 3-day grace period. Never set a minimum retention on an existing vault: AWS would then reject every backup job with a shorter retention, permanently. The first command lists the vault's recovery points, because the lock also applies to points the snapshot does not hold, and points without an expiry date can then never be deleted, or stop costing money, while the account exists. Name any such points that are known.
+2. **Deny key deletion by SCP**, only for `org_member: true` accounts where a store that does not survive uses a customer-managed key. The policy holds only a Deny statement (`kms:ScheduleKeyDeletion`, `kms:DeleteImportedKeyMaterial`, `organizations:LeaveOrganization`); an Allow statement would cancel an existing allow-list at that level. It is simulated by adding the statement to the account's last SCP level (or, if SCPs were not collected, to a full-access level). One fix covers all affected accounts of an organisation: create the policy once, attach it to each. It must be run from the management account, with SCPs enabled.
+3. **Back up daily into a new compliance-locked vault**, kept 35 days, minimum retention 30 days: one vault per account and region for all stores it would help. For rds and ebs the recovery point keeps the source key; for s3 and dynamodb it uses an AWS-managed key. S3 versioning must be on first. A bucket's region is its `region` field, else the only entry of `regions`, else the placeholder `<REGION>`. The backup role needs `AWSBackupServiceRolePolicyForBackup`, and for buckets `AWSBackupServiceRolePolicyForS3Backup`.
+
+Fixes 1 and 3 protect nothing until the grace period has passed, and fix 3 not until the first backup has completed; until then an attacker can still remove the lock. Within a kind, choose by total severity removed (erasable 3, conditional 2, delayed 1, survives 0). Start again from the cheapest kind after each choice, until nothing improves. S3 Object Lock is not offered, because default retention alone cannot protect older objects. Where a key risk remains and SCPs are not available, advise an alert on `ScheduleKeyDeletion`.
 
 Planning must stay fast: a fix only affects the stores it touches, so re-analyse only those and reuse the rest. The result must equal a full re-analysis.
 
 ## Known limits
 
-- An SCP does not bind the management account, and nothing but immutability binds the account root user.
+- An SCP does not bind the management account. It does bind the root user of member accounts, but root credentials are otherwise not analysed.
+- A compliance lock can be removed during its grace period. After that only closing the AWS account defeats it: AWS deletes the contents of closed accounts after 90 days, locked or not, and reopening the account within that time saves them. A credential in the management account can close member accounts.
 - Only the commercial AWS partition is supported.
 - Object Lock default retention covers each object only for a period after it was written. The collector cannot see per-object retention, so such buckets are at best `conditional` unless the operator supplies `all_locked_until`.
 - Pass-role and code-hijack routes cover the services listed above, not every AWS service.
