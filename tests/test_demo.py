@@ -66,7 +66,10 @@ def test_clinic_fixed_demo_verdicts() -> None:
 
     assert res.counts() == {"erasable": 0, "conditional": 0, "delayed": 0, "survives": 5}
     assert by_name["xray-images"].verdict == "survives"
-    assert by_name["xray-images"].basis == "immutable"
+    assert by_name["xray-images"].basis == "permissions"
+    assert any("management account" in n.lower() for n in by_name["xray-images"].notes)
+    assert by_name["donor-archive"].basis == "immutable"
+    assert by_name["website-assets"].basis == "immutable"
     # Verify xray-images survives because the SCP is present on account 111111111111.
     assert snap.accounts[0].scps is not None
 

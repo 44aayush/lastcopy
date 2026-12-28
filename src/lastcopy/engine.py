@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Any, Literal
 
 from lastcopy.iam import Access, Evaluator, Resource
 from lastcopy.model import (
+    Account,
     DynamoStore,
     EbsStore,
     Key,
+    Principal,
     RdsStore,
     RecoveryPoint,
     S3Store,
@@ -18,9 +21,44 @@ from lastcopy.model import (
     Store,
     Vault,
 )
-from lastcopy.reach import Foothold, compute_reach
+from lastcopy.reach import Foothold, compute_reach, synthetic_admin
 
 Speed = Literal["fast", "slow"]
+
+_GUARD_ACTIONS: dict[str, tuple[str, str | None]] = {
+    "s3": ("s3:PutBucketPolicy", "s3:DeleteBucketPolicy"),
+    "kms": ("kms:PutKeyPolicy", None),
+    "vault": ("backup:PutBackupVaultAccessPolicy", "backup:DeleteBackupVaultAccessPolicy"),
+    "dynamodb": ("dynamodb:PutResourcePolicy", "dynamodb:DeleteResourcePolicy"),
+}
+
+_GUARD_ALLOW_ACTIONS: dict[str, str] = {
+    "s3": "s3:*",
+    "kms": "kms:*",
+    "vault": "backup:*",
+    "dynamodb": "dynamodb:*",
+}
+
+_GUARD_POLICY_LABELS: dict[str, str] = {
+    "s3": "bucket policy",
+    "kms": "key policy",
+    "vault": "access policy",
+    "dynamodb": "resource policy",
+}
+
+_DYNAMO_ITEM_ACTIONS: frozenset[str] = frozenset(
+    {
+        "dynamodb:deleteitem",
+        "dynamodb:putitem",
+        "dynamodb:updateitem",
+        "dynamodb:batchwriteitem",
+        "dynamodb:partiqldelete",
+        "dynamodb:partiqlupdate",
+        "dynamodb:partiqlinsert",
+    }
+)
+
+_ActorKey = tuple[str, bool, bool]
 
 
 @dataclass(frozen=True)
@@ -52,7 +90,13 @@ class CopyResult:
     copy: Copy
     fast: Access
     eventual: Access
-    route: Route | None
+    fast_route: Route | None
+    eventual_route: Route | None
+
+    @property
+    def route(self) -> Route | None:
+        """Return fast_route if fast > NO else eventual_route."""
+        return self.fast_route if self.fast > Access.NO else self.eventual_route
 
 
 @dataclass(frozen=True)
@@ -97,31 +141,37 @@ class Analysis:
         return out
 
 
-def _best_action(
-    footholds: list[Foothold],
-    evaluator: Evaluator,
-    action: str,
-    resource: Resource,
-    *,
-    cap: Access = Access.YES,
-) -> tuple[Access, tuple[str, ...], str]:
-    """Find the strongest, shortest-path foothold for a single action."""
-    best_acc = Access.NO
-    best_steps: tuple[str, ...] = ()
-    best_actor = ""
-    for fh in footholds:
-        if fh.access <= best_acc and best_acc > Access.NO:
-            # Footholds are ordered (-access, len(steps)), so once fh.access < best_acc
-            # no remaining foothold can improve best_acc.
-            if fh.access < best_acc:
-                break
-        perm = evaluator.access(fh.principal, action, resource, elevated=fh.elevated)
-        acc = min(cap, fh.access, perm)
-        if acc > best_acc or (acc == best_acc and acc > Access.NO and len(fh.steps) < len(best_steps)):
-            best_acc = acc
-            best_steps = fh.steps
-            best_actor = fh.principal.name
-    return best_acc, best_steps, best_actor
+@dataclass(frozen=True)
+class _ActionOption:
+    """One pre-evaluated way a reach group can execute (action, resource)."""
+
+    access: Access
+    edit_cost: int  # 0 = direct, 1 = delete policy, 2 = put policy, 3 = delete + put
+    # Candidate actor triples (del_actor, put_actor, exec_actor) achieving `access`
+    actors: tuple[tuple[_ActorKey | None, _ActorKey | None, _ActorKey | None], ...]
+    guard_kind: str
+    guard_target: str
+    action: str
+
+
+@dataclass(frozen=True)
+class _RoutePlan:
+    """Route outcome computed once per reach equivalence class."""
+
+    actions: tuple[str, ...]
+    access: Access
+    speed: Speed
+    explanation: str
+    # Either static zero-permission route (part_options=()) or per-part chosen _ActionOption
+    part_options: tuple[_ActionOption, ...]
+
+
+def _speed_from_remaining(remaining: timedelta, min_lock_days: int) -> Speed | None:
+    if remaining <= timedelta(hours=48):
+        return "fast"
+    if remaining < timedelta(days=min_lock_days):
+        return "slow"
+    return None
 
 
 def _merge_steps(step_lists: list[tuple[str, ...]]) -> tuple[str, ...]:
@@ -136,133 +186,522 @@ def _merge_steps(step_lists: list[tuple[str, ...]]) -> tuple[str, ...]:
     return tuple(merged)
 
 
-def _route_all(
-    parts: list[tuple[str, Resource, Access]],
-    footholds: list[Foothold],
-    evaluator: Evaluator,
-    *,
-    speed: Speed,
-    explanation: str,
-) -> Route | None:
-    """Evaluate a conjunction of (action, resource, cap) requirements."""
-    # Prefer a single foothold if one achieves the same best access on all parts.
-    chosen_parts: list[tuple[Access, tuple[str, ...], str]] = []
-    for action, res, cap in parts:
-        acc, steps, actor = _best_action(footholds, evaluator, action, res, cap=cap)
-        if acc == Access.NO:
-            return None
-        chosen_parts.append((acc, steps, actor))
+class _EngineCtx:
+    """Shared caches and precomputed actor capability maps for one analyze() call."""
 
-    overall_acc = min(p[0] for p in chosen_parts)
-    merged_steps = _merge_steps([p[1] for p in chosen_parts])
+    def __init__(
+        self,
+        snapshot: Snapshot,
+        evaluator: Evaluator,
+        reach: dict[str, list[Foothold]],
+        extra_actors: list[tuple[Principal, bool, bool]],
+    ) -> None:
+        self.snapshot = snapshot
+        self.evaluator = evaluator
+        self.multi_account = len(snapshot.accounts) > 1
+        self.actors: dict[_ActorKey, tuple[Principal, bool, bool]] = {}
 
-    for fh in footholds:
-        if fh.access < overall_acc:
-            break
-        single_acc = fh.access
-        for action, res, cap in parts:
-            perm = evaluator.access(fh.principal, action, res, elevated=fh.elevated)
-            single_acc = min(single_acc, cap, perm)
-            if single_acc < overall_acc:
+        for footholds in reach.values():
+            for fh in footholds:
+                akey: _ActorKey = (fh.principal.arn, fh.elevated, fh.ignore_scps)
+                if akey not in self.actors:
+                    self.actors[akey] = (fh.principal, fh.elevated, fh.ignore_scps)
+
+        for p, elev, ign in extra_actors:
+            akey = (p.arn, elev, ign)
+            if akey not in self.actors:
+                self.actors[akey] = (p, elev, ign)
+
+        self._capable_cache: dict[
+            tuple[Any, ...], tuple[dict[str, Any] | None, dict[_ActorKey, Access]]
+        ] = {}
+        self._allow_all_pol_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        self._allow_all_eval_cache: dict[
+            tuple[Any, ...], tuple[dict[str, Any] | None, dict[_ActorKey, Access]]
+        ] = {}
+
+    def label(self, p: Principal) -> str:
+        if p.arn.endswith(":user/lastcopy-synthetic-admin"):
+            return p.name
+        if self.multi_account:
+            return f"{p.name} ({p.account_id})"
+        return p.name
+
+    def _allow_all_policy(self, kind: str, principal_arn: str) -> dict[str, Any]:
+        key = (kind, principal_arn)
+        pol = self._allow_all_pol_cache.get(key)
+        if pol is None:
+            pol = {
+                "Version": "2012-10-17",
+                "Statement": [
+                    {
+                        "Effect": "Allow",
+                        "Principal": {"AWS": principal_arn},
+                        "Action": _GUARD_ALLOW_ACTIONS[kind],
+                        "Resource": "*",
+                    }
+                ],
+            }
+            self._allow_all_pol_cache[key] = pol
+        return pol
+
+    def capable(self, action: str, resource: Resource) -> dict[_ActorKey, Access]:
+        key = (
+            action.lower(),
+            resource.arn,
+            resource.account_id,
+            resource.kind,
+            resource.any_resource,
+            id(resource.policy),
+        )
+        entry = self._capable_cache.get(key)
+        if entry is not None and entry[0] is resource.policy:
+            return entry[1]
+
+        out: dict[_ActorKey, Access] = {}
+        ev = self.evaluator
+        for akey, (p, elev, ign) in self.actors.items():
+            acc = ev.access(p, action, resource, elevated=elev, ignore_scps=ign)
+            if acc > Access.NO:
+                out[akey] = acc
+        self._capable_cache[key] = (resource.policy, out)
+        return out
+
+    def capable_with_put_allow(self, action: str, resource: Resource) -> dict[_ActorKey, Access]:
+        key = (
+            action.lower(),
+            resource.arn,
+            resource.account_id,
+            resource.kind,
+            resource.any_resource,
+        )
+        entry = self._allow_all_eval_cache.get(key)
+        if entry is not None:
+            return entry[1]
+
+        out: dict[_ActorKey, Access] = {}
+        ev = self.evaluator
+        for akey, (p, elev, ign) in self.actors.items():
+            pol = self._allow_all_policy(resource.kind, p.arn)
+            allow_res = Resource(
+                arn=resource.arn,
+                account_id=resource.account_id,
+                policy=pol,
+                kind=resource.kind,
+                guard_arn=resource.guard_arn,
+                any_resource=resource.any_resource,
+            )
+            acc = ev.access(p, action, allow_res, elevated=elev, ignore_scps=ign)
+            if acc > Access.NO:
+                out[akey] = acc
+        self._allow_all_eval_cache[key] = (None, out)
+        return out
+
+
+@dataclass(frozen=True)
+class _ReachGroup:
+    """Credentials sharing identical (actor_key -> access) reachabilities."""
+
+    reach_map: dict[_ActorKey, Access]
+    ordered_keys: tuple[_ActorKey, ...]
+
+
+def _eval_action_for_group(
+    ctx: _EngineCtx,
+    group: _ReachGroup,
+    action: str,
+    resource: Resource,
+    cap: Access = Access.YES,
+) -> _ActionOption | None:
+    """Find best access and winning actor tuples for (action, resource) over group."""
+    reach_map = group.reach_map
+    direct_cap = ctx.capable(action, resource)
+
+    best_direct = Access.NO
+    direct_actors: list[tuple[_ActorKey | None, _ActorKey | None, _ActorKey | None]] = []
+
+    if len(direct_cap) <= len(reach_map):
+        for akey, perm in direct_cap.items():
+            r_acc = reach_map.get(akey)
+            if r_acc is None:
+                continue
+            acc = min(cap, r_acc, perm)
+            if acc > best_direct:
+                best_direct = acc
+                direct_actors = [(None, None, akey)]
+            elif acc == best_direct and acc > Access.NO:
+                direct_actors.append((None, None, akey))
+    else:
+        for akey in group.ordered_keys:
+            r_acc = reach_map[akey]
+            if r_acc < best_direct:
                 break
-        if single_acc == overall_acc and len(fh.steps) <= len(merged_steps):
-            merged_steps = fh.steps
-            break
+            perm = direct_cap.get(akey)
+            if perm is None:
+                continue
+            acc = min(cap, r_acc, perm)
+            if acc > best_direct:
+                best_direct = acc
+                direct_actors = [(None, None, akey)]
+            elif acc == best_direct and acc > Access.NO:
+                direct_actors.append((None, None, akey))
 
-    return Route(
-        actions=tuple(act for act, _, _ in parts),
-        access=overall_acc,
-        speed=speed,
-        steps=merged_steps,
-        explanation=explanation,
+    if best_direct == cap or best_direct == Access.YES or resource.kind not in _GUARD_ACTIONS:
+        if best_direct == Access.NO:
+            return None
+        return _ActionOption(
+            access=best_direct,
+            edit_cost=0,
+            actors=tuple(direct_actors),
+            guard_kind=resource.kind,
+            guard_target=resource.guard_arn or resource.arn,
+            action=action,
+        )
+
+    # Guard editing (property of the credential's whole reach).
+    put_act, del_act = _GUARD_ACTIONS[resource.kind]
+    guard_arn = resource.guard_arn or resource.arn
+    guard_res = Resource(
+        arn=guard_arn,
+        account_id=resource.account_id,
+        policy=resource.policy,
+        kind=resource.kind,
+    )
+
+    def _best_in_cap(cap_map: dict[_ActorKey, Access]) -> tuple[Access, list[_ActorKey]]:
+        b = Access.NO
+        ks: list[_ActorKey] = []
+        if len(cap_map) <= len(reach_map):
+            for ak, pm in cap_map.items():
+                ra = reach_map.get(ak)
+                if ra is None:
+                    continue
+                v = min(ra, pm)
+                if v > b:
+                    b = v
+                    ks = [ak]
+                elif v == b and v > Access.NO:
+                    ks.append(ak)
+        else:
+            for ak in group.ordered_keys:
+                ra = reach_map[ak]
+                if ra < b:
+                    break
+                pm = cap_map.get(ak)
+                if pm is None:
+                    continue
+                v = min(ra, pm)
+                if v > b:
+                    b = v
+                    ks = [ak]
+                elif v == b and v > Access.NO:
+                    ks.append(ak)
+        return b, ks
+
+    best_acc = best_direct
+    best_cost = 0
+    best_actors = list(direct_actors)
+
+    del_acc = Access.NO
+    del_keys: list[_ActorKey] = []
+    if del_act is not None and resource.policy is not None:
+        del_acc, del_keys = _best_in_cap(ctx.capable(del_act, guard_res))
+        if del_acc > best_direct:
+            no_pol_res = Resource(
+                arn=resource.arn,
+                account_id=resource.account_id,
+                policy=None,
+                kind=resource.kind,
+                guard_arn=resource.guard_arn,
+                any_resource=resource.any_resource,
+            )
+            exec_acc, exec_keys = _best_in_cap(ctx.capable(action, no_pol_res))
+            after_del = min(cap, del_acc, exec_acc)
+            if after_del > best_acc:
+                best_acc = after_del
+                best_cost = 1
+                best_actors = [(d_k, None, e_k) for d_k in del_keys for e_k in exec_keys]
+
+    put_acc, put_keys = _best_in_cap(ctx.capable(put_act, guard_res))
+    put_del_keys: list[_ActorKey] = []
+    put_via_del_acc = Access.NO
+    if del_acc > put_acc and resource.policy is not None:
+        no_pol_guard = Resource(
+            arn=guard_arn,
+            account_id=resource.account_id,
+            policy=None,
+            kind=resource.kind,
+        )
+        p2_acc, p2_keys = _best_in_cap(ctx.capable(put_act, no_pol_guard))
+        cand_via_del = min(del_acc, p2_acc)
+        if cand_via_del > put_acc:
+            put_via_del_acc = cand_via_del
+            put_del_keys = p2_keys
+
+    eff_put_acc = max(put_acc, put_via_del_acc)
+    if eff_put_acc > best_acc:
+        use_del = put_via_del_acc > put_acc
+        active_put_keys = put_del_keys if use_del else put_keys
+        active_del_keys: list[_ActorKey | None] = list(del_keys) if use_del else [None]
+        edit_cost = 3 if use_del else 2
+
+        is_outside_bypass = (resource.kind == "s3") or (
+            resource.kind == "dynamodb" and action.lower() in _DYNAMO_ITEM_ACTIONS
+        )
+        if is_outside_bypass:
+            after_put = min(cap, eff_put_acc)
+            if after_put > best_acc:
+                best_acc = after_put
+                best_cost = edit_cost
+                best_actors = [
+                    (d_k, p_k, None)
+                    for d_k in active_del_keys
+                    for p_k in active_put_keys
+                ]
+        else:
+            allow_acc, allow_keys = _best_in_cap(ctx.capable_with_put_allow(action, resource))
+            after_put = min(cap, eff_put_acc, allow_acc)
+            if after_put > best_acc:
+                best_acc = after_put
+                best_cost = edit_cost
+                best_actors = [
+                    (d_k, p_k, e_k)
+                    for d_k in active_del_keys
+                    for p_k in active_put_keys
+                    for e_k in allow_keys
+                ]
+
+    if best_acc == Access.NO:
+        return None
+    return _ActionOption(
+        access=best_acc,
+        edit_cost=best_cost,
+        actors=tuple(best_actors),
+        guard_kind=resource.kind,
+        guard_target=guard_arn,
+        action=action,
     )
 
 
-def _route_single(
+def _plan_single(
+    ctx: _EngineCtx,
+    group: _ReachGroup,
     action: str,
     resource: Resource,
-    footholds: list[Foothold],
-    evaluator: Evaluator,
     *,
     speed: Speed,
     explanation: str,
     cap: Access = Access.YES,
-) -> Route | None:
-    acc, steps, _ = _best_action(footholds, evaluator, action, resource, cap=cap)
-    if acc == Access.NO:
+) -> _RoutePlan | None:
+    opt = _eval_action_for_group(ctx, group, action, resource, cap=cap)
+    if opt is None:
         return None
-    return Route(
+    return _RoutePlan(
         actions=(action,),
-        access=acc,
+        access=opt.access,
         speed=speed,
-        steps=steps,
         explanation=explanation,
+        part_options=(opt,),
     )
 
 
-def _pick_best_route(routes: list[Route]) -> Route | None:
-    best: Route | None = None
+def _plan_all(
+    ctx: _EngineCtx,
+    group: _ReachGroup,
+    parts: list[tuple[str, Resource, Access]],
+    *,
+    speed: Speed,
+    explanation: str,
+) -> _RoutePlan | None:
+    opts: list[_ActionOption] = []
+    for action, res, cap in parts:
+        opt = _eval_action_for_group(ctx, group, action, res, cap=cap)
+        if opt is None:
+            return None
+        opts.append(opt)
+    overall_acc = min(o.access for o in opts)
+    return _RoutePlan(
+        actions=tuple(act for act, _, _ in parts),
+        access=overall_acc,
+        speed=speed,
+        explanation=explanation,
+        part_options=tuple(opts),
+    )
+
+
+def _materialize_route(
+    plan: _RoutePlan,
+    ctx: _EngineCtx,
+    fh_by_actor: dict[_ActorKey, Foothold],
+    footholds: list[Foothold],
+) -> Route:
+    """Resolve concrete Route.steps for a specific credential from a _RoutePlan."""
+    if not plan.part_options:
+        return Route(
+            actions=plan.actions,
+            access=plan.access,
+            speed=plan.speed,
+            steps=(),
+            explanation=plan.explanation,
+        )
+
+    # Check if a single direct foothold achieves plan.access on all parts (no policy edits).
+    if all(opt.edit_cost == 0 for opt in plan.part_options):
+        exec_sets = [
+            {e_k for _, _, e_k in opt.actors if e_k is not None}
+            for opt in plan.part_options
+        ]
+        common = set.intersection(*exec_sets) if exec_sets else set()
+        if common:
+            best_fh = min(
+                (fh_by_actor[k] for k in common),
+                key=lambda f: (len(f.steps), f.elevated, f.ignore_scps, f.principal.arn),
+            )
+            return Route(
+                actions=plan.actions,
+                access=plan.access,
+                speed=plan.speed,
+                steps=best_fh.steps,
+                explanation=plan.explanation,
+            )
+
+    reach_step_lists: list[tuple[str, ...]] = []
+    edit_steps: list[str] = []
+    edit_seen: set[str] = set()
+    actor_actions: list[tuple[str, str]] = []
+    distinct_actors: set[str] = set()
+
+    for opt in plan.part_options:
+        # Pick the actor triple with the fewest total reach steps for this credential.
+        best_triple: tuple[_ActorKey | None, _ActorKey | None, _ActorKey | None] | None = None
+        best_len = 10**9
+        for triple in opt.actors:
+            keys_in_triple = {k for k in triple if k is not None}
+            total_len = sum(len(fh_by_actor[k].steps) for k in keys_in_triple)
+            if total_len < best_len:
+                best_len = total_len
+                best_triple = triple
+        assert best_triple is not None
+        d_k, p_k, e_k = best_triple
+
+        pol_label = _GUARD_POLICY_LABELS.get(opt.guard_kind, "policy")
+        put_act, del_act = _GUARD_ACTIONS.get(opt.guard_kind, ("", None))
+
+        if d_k is not None:
+            fh_d = fh_by_actor[d_k]
+            reach_step_lists.append(fh_d.steps)
+            d_lbl = ctx.label(fh_d.principal)
+            distinct_actors.add(fh_d.principal.arn)
+            step = f"{d_lbl} deletes the {pol_label} of {opt.guard_target}"
+            if step not in edit_seen:
+                edit_seen.add(step)
+                edit_steps.append(step)
+            if del_act is not None:
+                actor_actions.append((d_lbl, del_act))
+
+        if p_k is not None:
+            fh_p = fh_by_actor[p_k]
+            reach_step_lists.append(fh_p.steps)
+            p_lbl = ctx.label(fh_p.principal)
+            distinct_actors.add(fh_p.principal.arn)
+            step = f"{p_lbl} rewrites the {pol_label} of {opt.guard_target}"
+            if step not in edit_seen:
+                edit_seen.add(step)
+                edit_steps.append(step)
+            if e_k is not None:
+                actor_actions.append((p_lbl, put_act))
+
+        if e_k is not None:
+            fh_e = fh_by_actor[e_k]
+            reach_step_lists.append(fh_e.steps)
+            e_lbl = ctx.label(fh_e.principal)
+            distinct_actors.add(fh_e.principal.arn)
+            actor_actions.append((e_lbl, opt.action))
+
+    final_steps = list(_merge_steps(reach_step_lists))
+    final_steps.extend(edit_steps)
+    if len(distinct_actors) > 1:
+        seen_aa: set[tuple[str, str]] = set()
+        for actor_lbl, act in actor_actions:
+            if (actor_lbl, act) not in seen_aa:
+                seen_aa.add((actor_lbl, act))
+                final_steps.append(f"{actor_lbl} runs {act}")
+
+    return Route(
+        actions=plan.actions,
+        access=plan.access,
+        speed=plan.speed,
+        steps=tuple(final_steps),
+        explanation=plan.explanation,
+    )
+
+
+def _pick_best_plan(plans: list[_RoutePlan]) -> _RoutePlan | None:
+    best: _RoutePlan | None = None
     best_key: tuple[int, int, int] = (0, 0, 0)
-    for r in routes:
-        if r.access == Access.NO:
+    for p in plans:
+        if p.access == Access.NO:
             continue
-        key = (int(r.access), 1 if r.speed == "fast" else 0, -len(r.steps))
+        edit_penalty = -sum(o.edit_cost for o in p.part_options)
+        key = (int(p.access), 1 if p.speed == "fast" else 0, edit_penalty)
         if best is None or key > best_key:
-            best = r
+            best = p
             best_key = key
     return best
 
 
-def _key_routes(
+def _key_plans(
     kms_key_arn: str | None,
     keys_by_arn: dict[str, Key],
-    footholds: list[Foothold],
-    evaluator: Evaluator,
-) -> list[Route]:
+    ctx: _EngineCtx,
+    group: _ReachGroup,
+) -> list[_RoutePlan]:
     if kms_key_arn is None:
+        return []
+    if ":alias/aws/" in kms_key_arn or kms_key_arn.startswith("alias/aws/"):
         return []
     key = keys_by_arn.get(kms_key_arn)
     if key is None:
         return [
-            Route(
+            _RoutePlan(
                 actions=(),
                 access=Access.MAYBE,
                 speed="slow",
-                steps=(),
-                explanation=f"KMS key {kms_key_arn} is missing from snapshot",
+                explanation=f"KMS key {kms_key_arn} is missing from snapshot (no permission needed)",
+                part_options=(),
             )
         ]
     if key.manager == "AWS":
         return []
     key_res = Resource(arn=key.arn, account_id=key.account_id, policy=key.policy, kind="kms")
-    routes: list[Route] = []
-    sched = _route_single(
+    plans: list[_RoutePlan] = []
+    sched = _plan_single(
+        ctx,
+        group,
         "kms:ScheduleKeyDeletion",
         key_res,
-        footholds,
-        evaluator,
         speed="slow",
         explanation=f"Schedule deletion of KMS key {key.arn}",
     )
     if sched is not None:
-        routes.append(sched)
+        plans.append(sched)
     if key.origin == "EXTERNAL":
-        del_mat = _route_single(
+        del_mat = _plan_single(
+            ctx,
+            group,
             "kms:DeleteImportedKeyMaterial",
             key_res,
-            footholds,
-            evaluator,
             speed="fast",
             explanation=f"Delete imported key material on EXTERNAL key {key.arn}",
         )
         if del_mat is not None:
-            routes.append(del_mat)
-    return routes
+            plans.append(del_mat)
+    return plans
 
 
-def _s3_live_routes(
-    store: S3Store, footholds: list[Foothold], evaluator: Evaluator
-) -> list[Route]:
+def _s3_live_plans(
+    store: S3Store, ctx: _EngineCtx, group: _ReachGroup
+) -> list[_RoutePlan]:
     obj_res = Resource(
         arn=f"{store.arn}/*",
         account_id=store.account_id,
@@ -276,25 +715,26 @@ def _s3_live_routes(
         policy=store.policy,
         kind="s3",
     )
-    routes: list[Route] = []
+    plans: list[_RoutePlan] = []
     for act, res, desc in (
         ("s3:DeleteObject", obj_res, f"Delete objects in {store.name}"),
         ("s3:PutObject", obj_res, f"Overwrite objects in {store.name}"),
         ("s3:DeleteObjectVersion", obj_res, f"Delete object versions in {store.name}"),
         ("s3:PutLifecycleConfiguration", bkt_res, f"Expire objects via lifecycle on {store.name}"),
     ):
-        r = _route_single(act, res, footholds, evaluator, speed="fast", explanation=desc)
-        if r is not None:
-            routes.append(r)
-    return routes
+        p = _plan_single(ctx, group, act, res, speed="fast", explanation=desc)
+        if p is not None:
+            plans.append(p)
+    return plans
 
 
-def _s3_versions_routes(
+def _s3_versions_plans(
     store: S3Store,
-    footholds: list[Foothold],
-    evaluator: Evaluator,
+    ctx: _EngineCtx,
+    group: _ReachGroup,
+    collected_at: datetime,
     min_lock_days: int,
-) -> list[Route]:
+) -> list[_RoutePlan]:
     obj_res = Resource(
         arn=f"{store.arn}/*",
         account_id=store.account_id,
@@ -308,93 +748,99 @@ def _s3_versions_routes(
         policy=store.policy,
         kind="s3",
     )
-    cap = Access.MAYBE if store.mfa_delete else Access.YES
-    routes: list[Route] = []
+    cap_del = Access.MAYBE if store.mfa_delete else Access.YES
+    plans: list[_RoutePlan] = []
 
-    def _add_unlocked_routes(speed: Speed, note: str) -> None:
-        r_del = _route_single(
+    def _add_unlocked_plans(speed: Speed, note: str, extra_cap: Access = Access.YES) -> None:
+        p_del = _plan_single(
+            ctx,
+            group,
             "s3:DeleteObjectVersion",
             obj_res,
-            footholds,
-            evaluator,
             speed=speed,
             explanation=f"Delete object versions in {store.name}{note}",
-            cap=cap,
+            cap=min(cap_del, extra_cap),
         )
-        if r_del is not None:
-            routes.append(r_del)
+        if p_del is not None:
+            plans.append(p_del)
         if not store.mfa_delete:
-            r_lc = _route_single(
+            p_lc = _plan_single(
+                ctx,
+                group,
                 "s3:PutLifecycleConfiguration",
                 bkt_res,
-                footholds,
-                evaluator,
                 speed=speed,
                 explanation=f"Expire object versions via lifecycle on {store.name}{note}",
+                cap=extra_cap,
             )
-            if r_lc is not None:
-                routes.append(r_lc)
+            if p_lc is not None:
+                plans.append(p_lc)
 
     if store.object_lock is None:
-        _add_unlocked_routes("fast", " (MFA delete uncertain)" if store.mfa_delete else "")
-    elif store.object_lock.mode == "GOVERNANCE":
-        r_gov = _route_all(
-            [
-                ("s3:DeleteObjectVersion", obj_res, cap),
-                ("s3:BypassGovernanceRetention", obj_res, Access.YES),
-            ],
-            footholds,
-            evaluator,
-            speed="fast",
-            explanation=f"Bypass governance lock and delete versions in {store.name}",
-        )
-        if r_gov is not None:
-            routes.append(r_gov)
-        if store.object_lock.days < min_lock_days:
-            _add_unlocked_routes(
-                "slow",
-                f" after {store.object_lock.days}d governance lock expires",
+        _add_unlocked_plans("fast", " (MFA delete uncertain)" if store.mfa_delete else "")
+    else:
+        if store.object_lock.mode == "GOVERNANCE":
+            p_gov = _plan_all(
+                ctx,
+                group,
+                [
+                    ("s3:DeleteObjectVersion", obj_res, cap_del),
+                    ("s3:BypassGovernanceRetention", obj_res, Access.YES),
+                ],
+                speed="fast",
+                explanation=f"Bypass governance lock and delete versions in {store.name}",
             )
-    elif store.object_lock.mode == "COMPLIANCE":
-        if store.object_lock.days < min_lock_days:
-            _add_unlocked_routes(
-                "slow",
-                f" after {store.object_lock.days}d compliance lock expires",
+            if p_gov is not None:
+                plans.append(p_gov)
+
+        if store.object_lock.all_locked_until is None:
+            _add_unlocked_plans(
+                "fast",
+                " (default Object Lock only; older versions may be unlocked)",
+                extra_cap=Access.MAYBE,
             )
+        else:
+            rem = store.object_lock.all_locked_until - collected_at
+            spd = _speed_from_remaining(rem, min_lock_days)
+            if spd is not None:
+                _add_unlocked_plans(
+                    spd,
+                    f" after Object Lock expires on {store.object_lock.all_locked_until.isoformat()}",
+                )
 
-    return routes
+    return plans
 
 
-def _rds_live_routes(
-    store: RdsStore, footholds: list[Foothold], evaluator: Evaluator
-) -> list[Route]:
+def _rds_live_plans(
+    store: RdsStore, ctx: _EngineCtx, group: _ReachGroup
+) -> list[_RoutePlan]:
     db_res = Resource(arn=store.arn, account_id=store.account_id, policy=None, kind="other")
     if store.deletion_protection:
-        r = _route_all(
+        p = _plan_all(
+            ctx,
+            group,
             [
                 ("rds:ModifyDBInstance", db_res, Access.YES),
                 ("rds:DeleteDBInstance", db_res, Access.YES),
             ],
-            footholds,
-            evaluator,
             speed="fast",
             explanation=f"Disable deletion protection and delete RDS instance {store.name}",
         )
     else:
-        r = _route_single(
+        p = _plan_single(
+            ctx,
+            group,
             "rds:DeleteDBInstance",
             db_res,
-            footholds,
-            evaluator,
             speed="fast",
             explanation=f"Delete RDS instance {store.name}",
         )
-    return [r] if r is not None else []
+    return [p] if p is not None else []
 
 
-def _rds_automated_routes(
-    store: RdsStore, footholds: list[Foothold], evaluator: Evaluator
-) -> list[Route]:
+def _rds_automated_plans(
+    store: RdsStore, ctx: _EngineCtx, group: _ReachGroup
+) -> list[_RoutePlan]:
     db_res = Resource(arn=store.arn, account_id=store.account_id, policy=None, kind="other")
     auto_res = Resource(
         arn=store.automated_backup_arn or store.arn,
@@ -402,154 +848,183 @@ def _rds_automated_routes(
         policy=None,
         kind="other",
     )
-    routes: list[Route] = []
-    r_mod = _route_single(
+    plans: list[_RoutePlan] = []
+    p_mod = _plan_single(
+        ctx,
+        group,
         "rds:ModifyDBInstance",
         db_res,
-        footholds,
-        evaluator,
         speed="fast",
         explanation=f"Set automated backup retention to 0 on {store.name}",
     )
-    if r_mod is not None:
-        routes.append(r_mod)
-    routes.extend(_rds_live_routes(store, footholds, evaluator))
-    r_del = _route_single(
+    if p_mod is not None:
+        plans.append(p_mod)
+    plans.extend(_rds_live_plans(store, ctx, group))
+    p_del = _plan_single(
+        ctx,
+        group,
         "rds:DeleteDBInstanceAutomatedBackup",
         auto_res,
-        footholds,
-        evaluator,
         speed="fast",
         explanation=f"Delete RDS automated backups for {store.name}",
     )
-    if r_del is not None:
-        routes.append(r_del)
-    return routes
+    if p_del is not None:
+        plans.append(p_del)
+    return plans
 
 
-def _dynamodb_live_routes(
-    store: DynamoStore, footholds: list[Foothold], evaluator: Evaluator
-) -> list[Route]:
+def _dynamodb_live_plans(
+    store: DynamoStore, ctx: _EngineCtx, group: _ReachGroup
+) -> list[_RoutePlan]:
     tbl_res = Resource(
         arn=store.arn, account_id=store.account_id, policy=store.policy, kind="dynamodb"
     )
-    routes: list[Route] = []
+    plans: list[_RoutePlan] = []
     if store.deletion_protection:
-        r_tbl = _route_all(
+        p_tbl = _plan_all(
+            ctx,
+            group,
             [
                 ("dynamodb:UpdateTable", tbl_res, Access.YES),
                 ("dynamodb:DeleteTable", tbl_res, Access.YES),
             ],
-            footholds,
-            evaluator,
             speed="fast",
             explanation=f"Disable deletion protection and delete table {store.name}",
         )
     else:
-        r_tbl = _route_single(
+        p_tbl = _plan_single(
+            ctx,
+            group,
             "dynamodb:DeleteTable",
             tbl_res,
-            footholds,
-            evaluator,
             speed="fast",
             explanation=f"Delete DynamoDB table {store.name}",
         )
-    if r_tbl is not None:
-        routes.append(r_tbl)
+    if p_tbl is not None:
+        plans.append(p_tbl)
 
     for act in (
         "dynamodb:DeleteItem",
         "dynamodb:PutItem",
         "dynamodb:UpdateItem",
         "dynamodb:BatchWriteItem",
+        "dynamodb:PartiQLDelete",
+        "dynamodb:PartiQLUpdate",
+        "dynamodb:PartiQLInsert",
     ):
-        r = _route_single(
+        p = _plan_single(
+            ctx,
+            group,
             act,
             tbl_res,
-            footholds,
-            evaluator,
             speed="fast",
             explanation=f"Destroy table data in {store.name} via {act}",
         )
-        if r is not None:
-            routes.append(r)
-    return routes
+        if p is not None:
+            plans.append(p)
+    return plans
 
 
-def _ebs_snapshot_routes(
+def _ebs_live_plans(
+    store: EbsStore, ctx: _EngineCtx, group: _ReachGroup
+) -> list[_RoutePlan]:
+    vol_res = Resource(arn=store.arn, account_id=store.account_id, policy=None, kind="other")
+    inst_res = Resource(
+        arn=f"arn:aws:ec2:*:{store.account_id}:instance/*",
+        account_id=store.account_id,
+        policy=None,
+        kind="other",
+        any_resource=True,
+    )
+    plans: list[_RoutePlan] = []
+    p_del = _plan_single(
+        ctx,
+        group,
+        "ec2:DeleteVolume",
+        vol_res,
+        speed="fast",
+        explanation=f"Delete EBS volume {store.name}",
+    )
+    if p_del is not None:
+        plans.append(p_del)
+    p_term = _plan_single(
+        ctx,
+        group,
+        "ec2:TerminateInstances",
+        inst_res,
+        speed="fast",
+        explanation=f"Terminate instance attached to {store.name} (may delete volume on termination)",
+        cap=Access.MAYBE,
+    )
+    if p_term is not None:
+        plans.append(p_term)
+    return plans
+
+
+def _ebs_snapshot_plans(
     store: EbsStore,
     snap_idx: int,
-    footholds: list[Foothold],
-    evaluator: Evaluator,
+    ctx: _EngineCtx,
+    group: _ReachGroup,
     collected_at: datetime,
     min_lock_days: int,
-) -> list[Route]:
+) -> list[_RoutePlan]:
     snap = store.snapshots[snap_idx]
     snap_res = Resource(arn=snap.arn, account_id=store.account_id, policy=None, kind="other")
-    routes: list[Route] = []
+    plans: list[_RoutePlan] = []
     if snap.lock is None:
-        r = _route_single(
+        p = _plan_single(
+            ctx,
+            group,
             "ec2:DeleteSnapshot",
             snap_res,
-            footholds,
-            evaluator,
             speed="fast",
             explanation=f"Delete EBS snapshot {snap.arn}",
         )
-        if r is not None:
-            routes.append(r)
+        if p is not None:
+            plans.append(p)
     else:
-        expires_soon = (
-            snap.lock.expires_at is None
-            or (snap.lock.expires_at - collected_at) < timedelta(days=min_lock_days)
-        )
         if snap.lock.mode == "governance":
-            r_gov = _route_all(
+            p_gov = _plan_all(
+                ctx,
+                group,
                 [
                     ("ec2:UnlockSnapshot", snap_res, Access.YES),
                     ("ec2:DeleteSnapshot", snap_res, Access.YES),
                 ],
-                footholds,
-                evaluator,
                 speed="fast",
                 explanation=f"Unlock governance lock and delete EBS snapshot {snap.arn}",
             )
-            if r_gov is not None:
-                routes.append(r_gov)
-            if expires_soon:
-                r_slow = _route_single(
-                    "ec2:DeleteSnapshot",
-                    snap_res,
-                    footholds,
-                    evaluator,
-                    speed="slow",
-                    explanation=f"Delete EBS snapshot {snap.arn} after short governance lock expires",
-                )
-                if r_slow is not None:
-                    routes.append(r_slow)
-        elif snap.lock.mode == "compliance":
-            if expires_soon:
-                r_slow = _route_single(
-                    "ec2:DeleteSnapshot",
-                    snap_res,
-                    footholds,
-                    evaluator,
-                    speed="slow",
-                    explanation=f"Delete EBS snapshot {snap.arn} after short compliance lock expires",
-                )
-                if r_slow is not None:
-                    routes.append(r_slow)
-    return routes
+            if p_gov is not None:
+                plans.append(p_gov)
+        rem = (
+            (snap.lock.expires_at - collected_at)
+            if snap.lock.expires_at is not None
+            else timedelta(0)
+        )
+        spd = _speed_from_remaining(rem, min_lock_days)
+        if spd is not None:
+            p_exp = _plan_single(
+                ctx,
+                group,
+                "ec2:DeleteSnapshot",
+                snap_res,
+                speed=spd,
+                explanation=f"Delete EBS snapshot {snap.arn} ({'expired/no-expiry' if spd == 'fast' else 'short'} lock)",
+            )
+            if p_exp is not None:
+                plans.append(p_exp)
+    return plans
 
 
-def _recovery_point_routes(
+def _recovery_point_plans(
     rp: RecoveryPoint,
     vault: Vault,
-    footholds: list[Foothold],
-    evaluator: Evaluator,
+    ctx: _EngineCtx,
+    group: _ReachGroup,
     collected_at: datetime,
     min_lock_days: int,
-) -> list[Route]:
+) -> list[_RoutePlan]:
     rp_res = Resource(
         arn=rp.arn,
         account_id=vault.account_id,
@@ -563,70 +1038,60 @@ def _recovery_point_routes(
         policy=vault.policy,
         kind="vault",
     )
-    routes: list[Route] = []
+    plans: list[_RoutePlan] = []
 
-    is_immutable = (
+    is_locked_now = (
         vault.locked
         and vault.lock_date is not None
         and vault.lock_date <= collected_at
     )
-    short_retention = (
-        rp.delete_at is not None
-        and (rp.delete_at - rp.created_at) < timedelta(days=min_lock_days)
-    )
 
     if not vault.locked:
         for act in ("backup:DeleteRecoveryPoint", "backup:UpdateRecoveryPointLifecycle"):
-            r = _route_single(
+            p = _plan_single(
+                ctx,
+                group,
                 act,
                 rp_res,
-                footholds,
-                evaluator,
                 speed="fast",
                 explanation=f"Delete recovery point {rp.arn} in vault {vault.name}",
             )
-            if r is not None:
-                routes.append(r)
-    elif not is_immutable:
+            if p is not None:
+                plans.append(p)
+    elif not is_locked_now:
         for act in ("backup:DeleteRecoveryPoint", "backup:UpdateRecoveryPointLifecycle"):
-            r = _route_all(
+            p = _plan_all(
+                ctx,
+                group,
                 [
                     ("backup:DeleteBackupVaultLockConfiguration", vault_res, Access.YES),
                     (act, rp_res, Access.YES),
                 ],
-                footholds,
-                evaluator,
                 speed="fast",
                 explanation=f"Remove pending vault lock on {vault.name} and delete {rp.arn}",
             )
-            if r is not None:
-                routes.append(r)
-        if short_retention:
-            for act in ("backup:DeleteRecoveryPoint", "backup:UpdateRecoveryPointLifecycle"):
-                r = _route_single(
-                    act,
-                    rp_res,
-                    footholds,
-                    evaluator,
-                    speed="slow",
-                    explanation=f"Wait for short retention on {rp.arn} in vault {vault.name}",
-                )
-                if r is not None:
-                    routes.append(r)
-    elif short_retention:
-        for act in ("backup:DeleteRecoveryPoint", "backup:UpdateRecoveryPointLifecycle"):
-            r = _route_single(
-                act,
-                rp_res,
-                footholds,
-                evaluator,
-                speed="slow",
-                explanation=f"Wait for short retention on {rp.arn} in locked vault {vault.name}",
-            )
-            if r is not None:
-                routes.append(r)
+            if p is not None:
+                plans.append(p)
 
-    return routes
+    # Natural expiry applies in every vault (locked or not) and needs no permission.
+    if rp.delete_at is not None:
+        rem = rp.delete_at - collected_at
+        spd = _speed_from_remaining(rem, min_lock_days)
+        if spd is not None:
+            plans.append(
+                _RoutePlan(
+                    actions=(),
+                    access=Access.YES,
+                    speed=spd,
+                    explanation=(
+                        f"Recovery point {rp.arn} in vault {vault.name} expires on "
+                        f"{rp.delete_at.isoformat()} (no permission needed)"
+                    ),
+                    part_options=(),
+                )
+            )
+
+    return plans
 
 
 def _threat_steps_count(threat: Threat) -> int:
@@ -637,17 +1102,151 @@ def _threat_steps_count(threat: Threat) -> int:
     return len(seen)
 
 
+def _copy_plans(
+    spec: tuple[str, object],
+    ctx: _EngineCtx,
+    group: _ReachGroup,
+    keys_by_arn: dict[str, Key],
+    collected_at: datetime,
+    min_lock_days: int,
+) -> list[_RoutePlan]:
+    kind_tag, payload = spec
+    if kind_tag == "unverified":
+        return []
+    if kind_tag == "s3_live":
+        s: S3Store = payload  # type: ignore[assignment]
+        return _s3_live_plans(s, ctx, group) + _key_plans(s.kms_key_arn, keys_by_arn, ctx, group)
+    if kind_tag == "s3_versions":
+        s = payload  # type: ignore[assignment]
+        return _s3_versions_plans(s, ctx, group, collected_at, min_lock_days) + _key_plans(
+            s.kms_key_arn, keys_by_arn, ctx, group
+        )
+    if kind_tag == "s3_replica":
+        dest_s: S3Store = payload[0]  # type: ignore[index]
+        complete: bool = payload[1]  # type: ignore[index]
+        base = (
+            _s3_versions_plans(dest_s, ctx, group, collected_at, min_lock_days)
+            if dest_s.versioning == "Enabled"
+            else _s3_live_plans(dest_s, ctx, group)
+        )
+        extra: list[_RoutePlan] = []
+        if not complete:
+            extra.append(
+                _RoutePlan(
+                    actions=(),
+                    access=Access.MAYBE,
+                    speed="fast",
+                    explanation=(
+                        f"Replica {dest_s.name} has complete=false; pre-replication objects "
+                        "may be missing (no permission needed)"
+                    ),
+                    part_options=(),
+                )
+            )
+        return base + extra + _key_plans(dest_s.kms_key_arn, keys_by_arn, ctx, group)
+    if kind_tag == "rds_live":
+        rs: RdsStore = payload  # type: ignore[assignment]
+        return _rds_live_plans(rs, ctx, group) + _key_plans(rs.kms_key_arn, keys_by_arn, ctx, group)
+    if kind_tag == "rds_auto":
+        rs = payload  # type: ignore[assignment]
+        return _rds_automated_plans(rs, ctx, group) + _key_plans(
+            rs.kms_key_arn, keys_by_arn, ctx, group
+        )
+    if kind_tag == "rds_snap":
+        rs, idx = payload  # type: ignore[misc]
+        snap = rs.snapshots[idx]
+        snap_res = Resource(arn=snap.arn, account_id=rs.account_id, policy=None, kind="other")
+        p = _plan_single(
+            ctx,
+            group,
+            "rds:DeleteDBSnapshot",
+            snap_res,
+            speed="fast",
+            explanation=f"Delete RDS snapshot {snap.arn}",
+        )
+        return ([p] if p is not None else []) + _key_plans(
+            snap.kms_key_arn, keys_by_arn, ctx, group
+        )
+    if kind_tag == "ddb_live":
+        ds: DynamoStore = payload  # type: ignore[assignment]
+        return _dynamodb_live_plans(ds, ctx, group) + _key_plans(
+            ds.kms_key_arn, keys_by_arn, ctx, group
+        )
+    if kind_tag == "ddb_pitr":
+        ds = payload  # type: ignore[assignment]
+        tbl_res = Resource(
+            arn=ds.arn, account_id=ds.account_id, policy=ds.policy, kind="dynamodb"
+        )
+        p = _plan_single(
+            ctx,
+            group,
+            "dynamodb:UpdateContinuousBackups",
+            tbl_res,
+            speed="fast",
+            explanation=f"Disable DynamoDB PITR on {ds.name}",
+        )
+        return ([p] if p is not None else []) + _key_plans(
+            ds.kms_key_arn, keys_by_arn, ctx, group
+        )
+    if kind_tag == "ddb_bak":
+        ds, idx = payload  # type: ignore[misc]
+        bak = ds.backups[idx]
+        bak_res = Resource(arn=bak.arn, account_id=ds.account_id, policy=None, kind="other")
+        p = _plan_single(
+            ctx,
+            group,
+            "dynamodb:DeleteBackup",
+            bak_res,
+            speed="fast",
+            explanation=f"Delete DynamoDB backup {bak.arn}",
+        )
+        return ([p] if p is not None else []) + _key_plans(
+            ds.kms_key_arn, keys_by_arn, ctx, group
+        )
+    if kind_tag == "ebs_live":
+        es: EbsStore = payload  # type: ignore[assignment]
+        return _ebs_live_plans(es, ctx, group) + _key_plans(
+            es.kms_key_arn, keys_by_arn, ctx, group
+        )
+    if kind_tag == "ebs_snap":
+        es, idx = payload  # type: ignore[misc]
+        snap = es.snapshots[idx]
+        return _ebs_snapshot_plans(
+            es, idx, ctx, group, collected_at, min_lock_days
+        ) + _key_plans(snap.kms_key_arn, keys_by_arn, ctx, group)
+    if kind_tag == "backup_rp":
+        vault, rp = payload  # type: ignore[misc]
+        return _recovery_point_plans(
+            rp, vault, ctx, group, collected_at, min_lock_days
+        ) + _key_plans(rp.kms_key_arn, keys_by_arn, ctx, group)
+    return []
+
+
+def _verdict_from_access(fast: Access, eventual: Access) -> str:
+    if fast == Access.YES:
+        return "erasable"
+    if fast == Access.MAYBE:
+        return "conditional"
+    if eventual >= Access.MAYBE:
+        return "delayed"
+    return "survives"
+
+
 def analyze(
     snapshot: Snapshot,
     *,
     min_lock_days: int = 14,
     reach: dict[str, list[Foothold]] | None = None,
+    only: Collection[str] | None = None,
 ) -> Analysis:
-    """Analyze every store in snapshot to determine verdicts, survivors, and threats."""
+    """Analyze every store (or only those in `only`) in snapshot."""
     evaluator = Evaluator(snapshot)
     if reach is None:
         reach = compute_reach(snapshot, evaluator)
 
+    only_set: set[str] | None = set(only) if only is not None else None
+
+    accounts_by_id: dict[str, Account] = {a.account_id: a for a in snapshot.accounts}
     keys_by_arn: dict[str, Key] = {
         k.arn: k for acct in snapshot.accounts for k in acct.keys
     }
@@ -670,25 +1269,88 @@ def analyze(
         if p.arn in reach
     }
 
+    hypo_actors: list[tuple[Principal, bool, bool]] = [
+        (synthetic_admin(a.account_id), False, True) for a in snapshot.accounts
+    ]
+    ctx = _EngineCtx(snapshot, evaluator, reach, hypo_actors)
+
+    hypo_reach_map: dict[_ActorKey, Access] = {
+        (p.arn, False, True): Access.YES for p, _, _ in hypo_actors
+    }
+    hypo_group = _ReachGroup(
+        reach_map=hypo_reach_map,
+        ordered_keys=tuple(hypo_reach_map.keys()),
+    )
+
+    # Group credentials whose footholds are identical apart from path (steps).
+    cred_groups: dict[frozenset[tuple[_ActorKey, Access]], list[str]] = {}
+    group_specs: dict[frozenset[tuple[_ActorKey, Access]], _ReachGroup] = {}
+    cred_fh_maps: dict[str, dict[_ActorKey, Foothold]] = {}
+
+    for cred_arn, footholds in reach.items():
+        rmap: dict[_ActorKey, Access] = {}
+        fh_map: dict[_ActorKey, Foothold] = {}
+        ordered: list[_ActorKey] = []
+        for fh in footholds:
+            akey: _ActorKey = (fh.principal.arn, fh.elevated, fh.ignore_scps)
+            if akey not in rmap or fh.access > rmap[akey]:
+                rmap[akey] = fh.access
+                fh_map[akey] = fh
+                ordered.append(akey)
+        sig = frozenset(rmap.items())
+        cred_fh_maps[cred_arn] = fh_map
+        if sig not in group_specs:
+            group_specs[sig] = _ReachGroup(reach_map=rmap, ordered_keys=tuple(ordered))
+            cred_groups[sig] = [cred_arn]
+        else:
+            cred_groups[sig].append(cred_arn)
+
+    # Lazily computed reach & ctx ignoring SCPs for accounts whose management account is missing.
+    missing_mgmt_accts: frozenset[str] = frozenset(
+        a.account_id
+        for a in snapshot.accounts
+        if a.org_member is True
+        and a.scps is not None
+        and (a.management_account_id is None or a.management_account_id not in accounts_by_id)
+    )
+    lifted_missing_cache: list[tuple[_EngineCtx, list[_ReachGroup]] | None] = [None]
+
+    def _get_no_scp_eval(self_unused: None = None) -> tuple[_EngineCtx, list[_ReachGroup]]:
+        if lifted_missing_cache[0] is None:
+            l_reach = compute_reach(
+                snapshot, evaluator, ignore_scps_accounts=missing_mgmt_accts
+            )
+            l_ctx = _EngineCtx(snapshot, evaluator, l_reach, [])
+            seen_sigs: set[frozenset[tuple[_ActorKey, Access]]] = set()
+            out_groups: list[_ReachGroup] = []
+            for fhs in l_reach.values():
+                rmap: dict[_ActorKey, Access] = {}
+                ordered: list[_ActorKey] = []
+                for fh in fhs:
+                    akey: _ActorKey = (fh.principal.arn, fh.elevated, fh.ignore_scps)
+                    if akey not in rmap or fh.access > rmap[akey]:
+                        rmap[akey] = fh.access
+                        ordered.append(akey)
+                sig = frozenset(rmap.items())
+                if sig not in seen_sigs:
+                    seen_sigs.add(sig)
+                    out_groups.append(_ReachGroup(reach_map=rmap, ordered_keys=tuple(ordered)))
+            lifted_missing_cache[0] = (l_ctx, out_groups)
+        return lifted_missing_cache[0]
+
     store_results: list[StoreResult] = []
     collected_at = snapshot.collected_at
 
     for acct in snapshot.accounts:
-        if acct.stores and not any(
-            ":role/aws-service-role/" not in p.arn for p in acct.principals
-        ):
-            msg = (
-                f"Account {acct.account_id} ({acct.name}) has data stores but no principals; "
-                "verdicts mean nothing"
-            )
-            if msg not in snapshot.warnings:
-                snapshot.warnings.append(msg)
-
         for store in acct.stores:
+            if only_set is not None and store.arn not in only_set:
+                continue
+
             copies: list[Copy] = []
-            # Each entry: (Copy, route_builder(footholds) -> list[Route])
-            copy_entries: list[tuple[Copy, object]] = []
+            copy_entries: list[tuple[Copy, tuple[str, object]]] = []
+            seen_copy_ids: set[str] = set()
             notes: list[str] = []
+            relevant_accounts: set[str] = {store.account_id}
 
             live_copy = Copy(
                 id=f"{store.arn}#live",
@@ -697,6 +1359,9 @@ def analyze(
                 created_at=None,
                 verified=True,
             )
+
+            rps_for_store = rps_by_resource.get(store.arn, ())
+            rp_arns = {rp.arn for _, rp in rps_for_store}
 
             if isinstance(store, S3Store):
                 copies.append(live_copy)
@@ -711,29 +1376,33 @@ def analyze(
                     )
                     copies.append(ver_copy)
                     copy_entries.append((ver_copy, ("s3_versions", store)))
-                for dest_arn in store.replicates_to:
-                    dest = s3_by_arn.get(dest_arn)
+                for rep in store.replicates_to:
+                    if rep.arn in seen_copy_ids:
+                        continue
+                    seen_copy_ids.add(rep.arn)
+                    dest = s3_by_arn.get(rep.arn)
                     if dest is not None:
+                        relevant_accounts.add(dest.account_id)
                         rep_copy = Copy(
-                            id=dest_arn,
+                            id=rep.arn,
                             kind="s3_replica",
                             label=f"S3 replica ({dest.name})",
                             created_at=None,
                             verified=True,
                         )
                         copies.append(rep_copy)
-                        copy_entries.append((rep_copy, ("s3_replica", dest)))
+                        copy_entries.append((rep_copy, ("s3_replica", (dest, rep.complete))))
                     else:
                         rep_copy = Copy(
-                            id=dest_arn,
+                            id=rep.arn,
                             kind="s3_replica",
-                            label=f"S3 replica ({dest_arn})",
+                            label=f"S3 replica ({rep.arn})",
                             created_at=None,
                             verified=False,
                         )
                         copies.append(rep_copy)
                         copy_entries.append((rep_copy, ("unverified", None)))
-                        notes.append(f"Unverified replica {dest_arn} is outside the snapshot")
+                        notes.append(f"Unverified replica {rep.arn} is outside the snapshot")
 
             elif isinstance(store, RdsStore):
                 copies.append(live_copy)
@@ -749,6 +1418,9 @@ def analyze(
                     copies.append(auto_copy)
                     copy_entries.append((auto_copy, ("rds_auto", store)))
                 for idx, snap in enumerate(store.snapshots):
+                    if ":snapshot:rds:" in snap.arn or snap.arn in seen_copy_ids:
+                        continue
+                    seen_copy_ids.add(snap.arn)
                     snap_copy = Copy(
                         id=snap.arn,
                         kind="rds_snapshot",
@@ -773,6 +1445,9 @@ def analyze(
                     copies.append(pitr_copy)
                     copy_entries.append((pitr_copy, ("ddb_pitr", store)))
                 for idx, bak in enumerate(store.backups):
+                    if bak.arn in seen_copy_ids:
+                        continue
+                    seen_copy_ids.add(bak.arn)
                     bak_copy = Copy(
                         id=bak.arn,
                         kind="dynamodb_backup",
@@ -787,6 +1462,9 @@ def analyze(
                 copies.append(live_copy)
                 copy_entries.append((live_copy, ("ebs_live", store)))
                 for idx, snap in enumerate(store.snapshots):
+                    if snap.arn in rp_arns or snap.arn in seen_copy_ids:
+                        continue
+                    seen_copy_ids.add(snap.arn)
                     snap_copy = Copy(
                         id=snap.arn,
                         kind="ebs_snapshot",
@@ -797,7 +1475,11 @@ def analyze(
                     copies.append(snap_copy)
                     copy_entries.append((snap_copy, ("ebs_snap", (store, idx))))
 
-            for vault, rp in rps_by_resource.get(store.arn, ()):
+            for vault, rp in rps_for_store:
+                if rp.arn in seen_copy_ids:
+                    continue
+                seen_copy_ids.add(rp.arn)
+                relevant_accounts.add(vault.account_id)
                 rp_copy = Copy(
                     id=rp.arn,
                     kind="backup_recovery_point",
@@ -808,187 +1490,99 @@ def analyze(
                 copies.append(rp_copy)
                 copy_entries.append((rp_copy, ("backup_rp", (vault, rp))))
 
-            def _eval_copy_routes(spec: tuple[str, object], footholds: list[Foothold]) -> list[Route]:
-                kind_tag, payload = spec
-                if kind_tag == "unverified":
-                    return []
-                if kind_tag == "s3_live":
-                    s: S3Store = payload  # type: ignore[assignment]
-                    return _s3_live_routes(s, footholds, evaluator) + _key_routes(
-                        s.kms_key_arn, keys_by_arn, footholds, evaluator
-                    )
-                if kind_tag == "s3_versions":
-                    s = payload  # type: ignore[assignment]
-                    return _s3_versions_routes(
-                        s, footholds, evaluator, min_lock_days
-                    ) + _key_routes(s.kms_key_arn, keys_by_arn, footholds, evaluator)
-                if kind_tag == "s3_replica":
-                    dest_s: S3Store = payload  # type: ignore[assignment]
-                    base = (
-                        _s3_versions_routes(dest_s, footholds, evaluator, min_lock_days)
-                        if dest_s.versioning == "Enabled"
-                        else _s3_live_routes(dest_s, footholds, evaluator)
-                    )
-                    return base + _key_routes(
-                        dest_s.kms_key_arn, keys_by_arn, footholds, evaluator
-                    )
-                if kind_tag == "rds_live":
-                    rs: RdsStore = payload  # type: ignore[assignment]
-                    return _rds_live_routes(rs, footholds, evaluator) + _key_routes(
-                        rs.kms_key_arn, keys_by_arn, footholds, evaluator
-                    )
-                if kind_tag == "rds_auto":
-                    rs = payload  # type: ignore[assignment]
-                    return _rds_automated_routes(rs, footholds, evaluator) + _key_routes(
-                        rs.kms_key_arn, keys_by_arn, footholds, evaluator
-                    )
-                if kind_tag == "rds_snap":
-                    rs, idx = payload  # type: ignore[misc]
-                    snap = rs.snapshots[idx]
-                    snap_res = Resource(
-                        arn=snap.arn, account_id=rs.account_id, policy=None, kind="other"
-                    )
-                    r = _route_single(
-                        "rds:DeleteDBSnapshot",
-                        snap_res,
-                        footholds,
-                        evaluator,
-                        speed="fast",
-                        explanation=f"Delete RDS snapshot {snap.arn}",
-                    )
-                    return ([r] if r is not None else []) + _key_routes(
-                        snap.kms_key_arn, keys_by_arn, footholds, evaluator
-                    )
-                if kind_tag == "ddb_live":
-                    ds: DynamoStore = payload  # type: ignore[assignment]
-                    return _dynamodb_live_routes(ds, footholds, evaluator) + _key_routes(
-                        ds.kms_key_arn, keys_by_arn, footholds, evaluator
-                    )
-                if kind_tag == "ddb_pitr":
-                    ds = payload  # type: ignore[assignment]
-                    tbl_res = Resource(
-                        arn=ds.arn,
-                        account_id=ds.account_id,
-                        policy=ds.policy,
-                        kind="dynamodb",
-                    )
-                    r = _route_single(
-                        "dynamodb:UpdateContinuousBackups",
-                        tbl_res,
-                        footholds,
-                        evaluator,
-                        speed="fast",
-                        explanation=f"Disable DynamoDB PITR on {ds.name}",
-                    )
-                    return ([r] if r is not None else []) + _key_routes(
-                        ds.kms_key_arn, keys_by_arn, footholds, evaluator
-                    )
-                if kind_tag == "ddb_bak":
-                    ds, idx = payload  # type: ignore[misc]
-                    bak = ds.backups[idx]
-                    bak_res = Resource(
-                        arn=bak.arn, account_id=ds.account_id, policy=None, kind="other"
-                    )
-                    r = _route_single(
-                        "dynamodb:DeleteBackup",
-                        bak_res,
-                        footholds,
-                        evaluator,
-                        speed="fast",
-                        explanation=f"Delete DynamoDB backup {bak.arn}",
-                    )
-                    return ([r] if r is not None else []) + _key_routes(
-                        ds.kms_key_arn, keys_by_arn, footholds, evaluator
-                    )
-                if kind_tag == "ebs_live":
-                    es: EbsStore = payload  # type: ignore[assignment]
-                    vol_res = Resource(
-                        arn=es.arn, account_id=es.account_id, policy=None, kind="other"
-                    )
-                    r = _route_single(
-                        "ec2:DeleteVolume",
-                        vol_res,
-                        footholds,
-                        evaluator,
-                        speed="fast",
-                        explanation=f"Delete EBS volume {es.name}",
-                    )
-                    return ([r] if r is not None else []) + _key_routes(
-                        es.kms_key_arn, keys_by_arn, footholds, evaluator
-                    )
-                if kind_tag == "ebs_snap":
-                    es, idx = payload  # type: ignore[misc]
-                    snap = es.snapshots[idx]
-                    return _ebs_snapshot_routes(
-                        es, idx, footholds, evaluator, collected_at, min_lock_days
-                    ) + _key_routes(snap.kms_key_arn, keys_by_arn, footholds, evaluator)
-                if kind_tag == "backup_rp":
-                    vault, rp = payload  # type: ignore[misc]
-                    return _recovery_point_routes(
-                        rp, vault, footholds, evaluator, collected_at, min_lock_days
-                    ) + _key_routes(rp.kms_key_arn, keys_by_arn, footholds, evaluator)
-                return []
-
-            # Track per-copy worst eventual access across all credentials for survivors.
-            copy_destroyed_eventually: dict[str, bool] = {
-                c.id: False for c in copies if c.verified and c.kind != "live"
-            }
             threats: list[Threat] = []
+            store_fast = Access.NO
+            store_eventual = Access.NO
 
-            for cred_arn, footholds in reach.items():
-                cred_principal = principals_by_arn.get(cred_arn)
-                cred_name = cred_principal.name if cred_principal else cred_arn.rsplit("/", 1)[-1]
-                copy_results: list[CopyResult] = []
+            for sig, cred_arns in cred_groups.items():
+                group = group_specs[sig]
                 verified_fast = Access.YES
                 verified_eventual = Access.YES
+                per_copy_summary: list[
+                    tuple[Copy, Access, Access, _RoutePlan | None, _RoutePlan | None]
+                ] = []
 
-                for copy, spec in copy_entries:
-                    routes = _eval_copy_routes(spec, footholds)
-                    fast = max((r.access for r in routes if r.speed == "fast"), default=Access.NO)
-                    eventual = max((r.access for r in routes), default=Access.NO)
-                    best_route = _pick_best_route(routes)
-                    copy_results.append(
-                        CopyResult(copy=copy, fast=fast, eventual=eventual, route=best_route)
-                    )
-                    if copy.verified:
+                for copy_obj, spec in copy_entries:
+                    plans = _copy_plans(spec, ctx, group, keys_by_arn, collected_at, min_lock_days)
+                    fast_plan = _pick_best_plan([p for p in plans if p.speed == "fast"])
+                    eventual_plan = _pick_best_plan(plans)
+                    fast = fast_plan.access if fast_plan is not None else Access.NO
+                    eventual = eventual_plan.access if eventual_plan is not None else Access.NO
+                    per_copy_summary.append((copy_obj, fast, eventual, fast_plan, eventual_plan))
+                    if copy_obj.verified:
                         verified_fast = min(verified_fast, fast)
                         verified_eventual = min(verified_eventual, eventual)
-                        if copy.kind != "live" and eventual > Access.NO:
-                            copy_destroyed_eventually[copy.id] = True
 
                 if verified_eventual > Access.NO:
-                    threats.append(
-                        Threat(
-                            principal_arn=cred_arn,
-                            principal_name=cred_name,
-                            fast=verified_fast,
-                            eventual=verified_eventual,
-                            results=copy_results,
+                    store_fast = max(store_fast, verified_fast)
+                    store_eventual = max(store_eventual, verified_eventual)
+                    for cred_arn in cred_arns:
+                        cred_principal = principals_by_arn.get(cred_arn)
+                        cred_name = (
+                            cred_principal.name
+                            if cred_principal
+                            else cred_arn.rsplit("/", 1)[-1]
                         )
-                    )
+                        fh_map = cred_fh_maps[cred_arn]
+                        footholds = reach[cred_arn]
+                        copy_results: list[CopyResult] = []
+                        for copy_obj, fast, eventual, fast_plan, eventual_plan in per_copy_summary:
+                            f_route = (
+                                _materialize_route(fast_plan, ctx, fh_map, footholds)
+                                if fast_plan is not None
+                                else None
+                            )
+                            if eventual_plan is None:
+                                e_route = None
+                            elif eventual_plan is fast_plan:
+                                e_route = f_route
+                            else:
+                                e_route = _materialize_route(
+                                    eventual_plan, ctx, fh_map, footholds
+                                )
+                            copy_results.append(
+                                CopyResult(
+                                    copy=copy_obj,
+                                    fast=fast,
+                                    eventual=eventual,
+                                    fast_route=f_route,
+                                    eventual_route=e_route,
+                                )
+                            )
+                        threats.append(
+                            Threat(
+                                principal_arn=cred_arn,
+                                principal_name=cred_name,
+                                fast=verified_fast,
+                                eventual=verified_eventual,
+                                results=copy_results,
+                            )
+                        )
 
             threats.sort(
-                key=lambda t: (-int(t.fast), -int(t.eventual), _threat_steps_count(t), t.principal_name)
+                key=lambda t: (
+                    -int(t.fast),
+                    -int(t.eventual),
+                    _threat_steps_count(t),
+                    t.principal_name,
+                )
             )
 
             no_backup = not any(c.verified and c.kind != "live" for c in copies)
-            survivors = [
-                c
-                for c in copies
-                if c.verified and c.kind != "live" and not copy_destroyed_eventually[c.id]
-            ]
 
-            store_fast = max((t.fast for t in threats), default=Access.NO)
-            store_eventual = max((t.eventual for t in threats), default=Access.NO)
+            # Immutability: copy must withstand a hypothetical allow-everything principal with no SCP.
+            survivors: list[Copy] = []
+            for copy_obj, spec in copy_entries:
+                if not (copy_obj.verified and copy_obj.kind != "live"):
+                    continue
+                hypo_plans = _copy_plans(
+                    spec, ctx, hypo_group, keys_by_arn, collected_at, min_lock_days
+                )
+                hypo_eventual = max((p.access for p in hypo_plans), default=Access.NO)
+                if hypo_eventual == Access.NO:
+                    survivors.append(copy_obj)
 
-            if store_fast == Access.YES:
-                verdict = "erasable"
-            elif store_fast == Access.MAYBE:
-                verdict = "conditional"
-            elif store_eventual >= Access.MAYBE:
-                verdict = "delayed"
-            else:
-                verdict = "survives"
+            verdict = _verdict_from_access(store_fast, store_eventual)
 
             basis: str | None = None
             if verdict == "survives":
@@ -1000,6 +1594,39 @@ def analyze(
                 if age > timedelta(days=35):
                     notes.append(
                         f"Newest surviving recovery date is {age.days} days old (> 35 days)"
+                    )
+
+            # Note if verdict depends on an SCP and the management account is missing.
+            missing_rel = sorted(relevant_accounts & missing_mgmt_accts)
+            if missing_rel and verdict != "erasable":
+                l_ctx, lifted_groups = _get_no_scp_eval()
+                lifted_fast = Access.NO
+                lifted_eventual = Access.NO
+                for lg in lifted_groups:
+                    lf = Access.YES
+                    le = Access.YES
+                    for copy_obj, spec in copy_entries:
+                        if not copy_obj.verified:
+                            continue
+                        plans = _copy_plans(
+                            spec, l_ctx, lg, keys_by_arn, collected_at, min_lock_days
+                        )
+                        f_acc = max(
+                            (p.access for p in plans if p.speed == "fast"), default=Access.NO
+                        )
+                        e_acc = max((p.access for p in plans), default=Access.NO)
+                        lf = min(lf, f_acc)
+                        le = min(le, e_acc)
+                    lifted_fast = max(lifted_fast, lf)
+                    lifted_eventual = max(lifted_eventual, le)
+                lifted_verdict = _verdict_from_access(lifted_fast, lifted_eventual)
+                if lifted_verdict != verdict:
+                    acct_desc = ", ".join(
+                        f"{aid} (management account {accounts_by_id[aid].management_account_id or 'unknown'})"
+                        for aid in missing_rel
+                    )
+                    notes.append(
+                        f"Verdict depends on an SCP in {acct_desc}, which is not in the snapshot"
                     )
 
             store_results.append(

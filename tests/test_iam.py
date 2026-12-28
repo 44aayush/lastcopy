@@ -37,6 +37,7 @@ def _eval_single(
     action="s3:DeleteObject",
     user_name="alice",
     elevated=False,
+    ignore_scps=False,
 ) -> Access:
     accts = [
         account_dict(
@@ -59,7 +60,7 @@ def _eval_single(
         kind=res_kind,
         guard_arn=res_guard_arn,
     )
-    return ev.access(principal, action, res, elevated=elevated)
+    return ev.access(principal, action, res, elevated=elevated, ignore_scps=ignore_scps)
 
 
 def test_wildcard_case_and_literal_bracket() -> None:
@@ -353,33 +354,22 @@ def test_cross_account_needs_both_and_ignores_target_scp() -> None:
     assert _eval_single(policies=id_pol, res_policy=None, res_acct=ACCT2) == Access.NO
 
 
-def test_put_bucket_policy_defeats_bucket_deny_but_not_identity_or_scp_deny() -> None:
+def test_evaluator_does_not_rewrite_guard_policies_itself() -> None:
     id_pol = [inline_policy("s3", stmt("Allow", "s3:*", "*"))]
     bkt_pol = policy_doc(
         stmt("Deny", "s3:DeleteObject", "arn:aws:s3:::bkt/*", principal="*"),
         stmt("Allow", "s3:PutBucketPolicy", "arn:aws:s3:::bkt", principal="*"),
     )
-    assert _eval_single(policies=id_pol, res_policy=bkt_pol) == Access.YES
-
-    # Identity deny still holds
-    id_deny = [
-        inline_policy(
-            "s3",
-            stmt("Allow", "s3:*", "*"),
-            stmt("Deny", "s3:DeleteObject", "*"),
-        )
-    ]
-    assert _eval_single(policies=id_deny, res_policy=bkt_pol) == Access.NO
-
-    # SCP deny still holds
+    # Guard-editing is evaluated at the reach/engine layer, not inside Evaluator.access.
+    assert _eval_single(policies=id_pol, res_policy=bkt_pol) == Access.NO
     assert (
         _eval_single(
             policies=id_pol,
             res_policy=bkt_pol,
-            org_member=True,
-            scps=[[policy_doc(stmt("Allow", "*", "*"), stmt("Deny", "s3:DeleteObject", "*"))]],
+            action="s3:PutBucketPolicy",
+            res_arn="arn:aws:s3:::bkt",
         )
-        == Access.NO
+        == Access.YES
     )
 
 
@@ -575,4 +565,108 @@ def test_glob_overlap_cover_and_non_exponential_runtime() -> None:
     assert glob_matches(pat, "a" * 80) is False
     assert globs_overlap(pat, "*a" * 12 + "*c") is False  # must end in both b and c
     assert glob_covers(pat, "a" * 40 + "*") is False
+    assert time.monotonic() - t0 < 0.5
+
+
+def test_trivially_satisfiable_tls_conditions() -> None:
+    id_pol = [inline_policy("s3", stmt("Allow", "s3:*", "*"))]
+    tls_deny = policy_doc(
+        stmt(
+            "Deny",
+            "s3:*",
+            "*",
+            principal="*",
+            condition={"Bool": {"aws:SecureTransport": "false"}},
+        )
+    )
+    assert _eval_single(policies=id_pol, res_policy=tls_deny) == Access.YES
+
+    tls_ver_deny = policy_doc(
+        stmt(
+            "Deny",
+            "s3:*",
+            "*",
+            principal="*",
+            condition={"NumericLessThan": {"s3:TlsVersion": "1.2"}},
+        )
+    )
+    assert _eval_single(policies=id_pol, res_policy=tls_ver_deny) == Access.YES
+
+    tls_allow = inline_policy(
+        "tls",
+        stmt("Allow", "s3:*", "*", condition={"Bool": {"aws:SecureTransport": "true"}}),
+    )
+    assert _eval_single(policies=[tls_allow]) == Access.YES
+
+    # Mixed condition is NOT trivially satisfiable.
+    mixed_deny = policy_doc(
+        stmt(
+            "Deny",
+            "s3:*",
+            "*",
+            principal="*",
+            condition={
+                "Bool": {"aws:SecureTransport": "false"},
+                "IpAddress": {"aws:SourceIp": "10.0.0.0/8"},
+            },
+        )
+    )
+    assert _eval_single(policies=id_pol, res_policy=mixed_deny) == Access.MAYBE
+
+
+def test_assumed_role_session_principal_matches_role() -> None:
+    r = role_dict("ops-role", ACCT1)
+    bkt_pol = policy_doc(
+        stmt(
+            "Allow",
+            "s3:DeleteObject",
+            "*",
+            principal={"AWS": f"arn:aws:sts::{ACCT1}:assumed-role/ops-role/ci-session"},
+        )
+    )
+    snap = parse_snapshot(snapshot_dict(account_dict(ACCT1, principals=[r], stores=[s3_dict("bkt")])))
+    ev = Evaluator(snap)
+    res = Resource(arn="arn:aws:s3:::bkt/obj", account_id=ACCT1, policy=bkt_pol, kind="s3")
+    assert ev.access(snap.accounts[0].principals[0], "s3:DeleteObject", res) == Access.YES
+
+
+def test_kms_destructive_actions_blocked_across_accounts() -> None:
+    id_pol = [inline_policy("kms", stmt("Allow", "kms:*", "*"))]
+    key_pol = policy_doc(stmt("Allow", "kms:*", "*", principal={"AWS": f"arn:aws:iam::{ACCT1}:root"}))
+    for act in ("kms:ScheduleKeyDeletion", "kms:DeleteImportedKeyMaterial", "kms:PutKeyPolicy"):
+        assert (
+            _eval_single(
+                policies=id_pol,
+                res_policy=key_pol,
+                res_kind="kms",
+                res_arn=f"arn:aws:kms:us-east-1:{ACCT2}:key/k1",
+                res_guard_arn=None,
+                res_acct=ACCT2,
+                action=act,
+            )
+            == Access.NO
+        )
+
+
+def test_ignore_scps_flag() -> None:
+    id_pol = [inline_policy("s3", stmt("Allow", "*", "*"))]
+    scp = [[policy_doc(stmt("Allow", "*", "*"), stmt("Deny", "s3:DeleteObject", "*"))]]
+    assert _eval_single(policies=id_pol, org_member=True, scps=scp, ignore_scps=False) == Access.NO
+    assert _eval_single(policies=id_pol, org_member=True, scps=scp, ignore_scps=True) == Access.YES
+
+
+def test_backslash_in_username_and_linear_malformed_variables() -> None:
+    pol_user = inline_policy("p", stmt("Allow", "s3:*", "arn:aws:s3:::home/${aws:username}/*"))
+    assert (
+        _eval_single(
+            policies=[pol_user],
+            user_name=r"alice\1",
+            res_arn=r"arn:aws:s3:::home/alice\1/x",
+        )
+        == Access.YES
+    )
+
+    t0 = time.monotonic()
+    evil_pol = inline_policy("evil", stmt("Allow", "s3:*", "arn:aws:s3:::bkt/" + ("${" * 40000)))
+    assert _eval_single(policies=[evil_pol], res_arn="arn:aws:s3:::bkt/x") == Access.NO
     assert time.monotonic() - t0 < 0.5

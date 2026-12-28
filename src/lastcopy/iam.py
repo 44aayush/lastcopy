@@ -31,25 +31,15 @@ class Resource:
     any_resource: bool = False
 
 
-_GUARD_ACTIONS: dict[str, tuple[str, str | None]] = {
-    "s3": ("s3:PutBucketPolicy", "s3:DeleteBucketPolicy"),
-    "kms": ("kms:PutKeyPolicy", None),
-    "vault": ("backup:PutBackupVaultAccessPolicy", "backup:DeleteBackupVaultAccessPolicy"),
-    "dynamodb": ("dynamodb:PutResourcePolicy", "dynamodb:DeleteResourcePolicy"),
-}
-
-_GUARD_ALLOW_ACTIONS: dict[str, str] = {
-    "s3": "s3:*",
-    "kms": "kms:*",
-    "vault": "backup:*",
-    "dynamodb": "dynamodb:*",
-}
-
 _ANY_RESOURCE_ACTIONS: frozenset[str] = frozenset(
     {"ec2:runinstances", "lambda:createfunction", "lambda:invokefunction"}
 )
 
-_VAR_RE = re.compile(r"\$\{[^}]+\}")
+_SAME_ACCOUNT_ONLY_KMS: frozenset[str] = frozenset(
+    {"kms:schedulekeydeletion", "kms:deleteimportedkeymaterial", "kms:putkeypolicy"}
+)
+
+_VAR_RE = re.compile(r"\$\{[^{}]+\}")
 _USERNAME_VAR_RE = re.compile(r"\$\{aws:username\}", re.IGNORECASE)
 
 
@@ -267,28 +257,255 @@ def statements_of(doc: dict[str, Any]) -> list[dict[str, Any]]:
     return []
 
 
-def _action_matches(stmt: dict[str, Any], action: str) -> bool:
-    if "Action" in stmt:
-        patterns = [p for p in as_list(stmt["Action"]) if isinstance(p, str)]
-        return any(glob_matches(p, action, case_sensitive=False) for p in patterns)
-    if "NotAction" in stmt:
-        patterns = [p for p in as_list(stmt["NotAction"]) if isinstance(p, str)]
-        return not any(glob_matches(p, action, case_sensitive=False) for p in patterns)
+def _parse_float(val: Any) -> float | None:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        try:
+            return float(val)
+        except ValueError:
+            return None
+    return None
+
+
+def _is_bool_val(val: Any, expected: bool) -> bool:
+    if val is expected:
+        return True
+    if isinstance(val, str):
+        return val.lower() == ("true" if expected else "false")
     return False
+
+
+def _is_trivial_condition(condition: Any, effect: str) -> bool:
+    """Return True if condition only checks TLS/SecureTransport in a caller-satisfiable way."""
+    if not isinstance(condition, dict) or not condition:
+        return False
+    for op, kmap in condition.items():
+        if not isinstance(op, str) or not isinstance(kmap, dict) or not kmap:
+            return False
+        op_l = op.lower()
+        for key, raw_val in kmap.items():
+            if not isinstance(key, str):
+                return False
+            key_l = key.lower()
+            vals = as_list(raw_val)
+            if not vals:
+                return False
+            if effect == "Deny":
+                if key_l == "aws:securetransport":
+                    if op_l in (
+                        "bool",
+                        "boolifexists",
+                        "stringequals",
+                        "stringequalsifexists",
+                        "stringequalsignorecase",
+                        "stringequalsignorecaseifexists",
+                    ):
+                        if not all(_is_bool_val(v, False) for v in vals):
+                            return False
+                    elif op_l in (
+                        "stringnotequals",
+                        "stringnotequalsifexists",
+                        "stringnotequalsignorecase",
+                        "stringnotequalsignorecaseifexists",
+                    ):
+                        if not all(_is_bool_val(v, True) for v in vals):
+                            return False
+                    else:
+                        return False
+                elif key_l == "s3:tlsversion":
+                    if op_l in ("numericlessthan", "numericlessthanifexists"):
+                        for v in vals:
+                            num = _parse_float(v)
+                            if num is None or num > 1.3:
+                                return False
+                    elif op_l in ("numericlessthanequals", "numericlessthanequalsifexists"):
+                        for v in vals:
+                            num = _parse_float(v)
+                            if num is None or num >= 1.3:
+                                return False
+                    else:
+                        return False
+                else:
+                    return False
+            else:  # Allow
+                if key_l == "aws:securetransport":
+                    if op_l in (
+                        "bool",
+                        "boolifexists",
+                        "stringequals",
+                        "stringequalsifexists",
+                        "stringequalsignorecase",
+                        "stringequalsignorecaseifexists",
+                    ):
+                        if not all(_is_bool_val(v, True) for v in vals):
+                            return False
+                    else:
+                        return False
+                elif key_l == "s3:tlsversion":
+                    if op_l in (
+                        "numericgreaterthanequals",
+                        "numericgreaterthanequalsifexists",
+                    ):
+                        for v in vals:
+                            num = _parse_float(v)
+                            if num is None or num > 1.3:
+                                return False
+                    elif op_l in ("numericgreaterthan", "numericgreaterthanifexists"):
+                        for v in vals:
+                            num = _parse_float(v)
+                            if num is None or num >= 1.3:
+                                return False
+                    else:
+                        return False
+                else:
+                    return False
+    return True
+
+
+@dataclass(frozen=True)
+class _CompiledStmt:
+    effect: str
+    conditional: bool
+    has_not_action: bool
+    action_patterns: tuple[str, ...]
+    exact_actions: frozenset[str]
+    resource_mode: str  # "resource" | "not_resource" | "none"
+    resource_patterns: tuple[str, ...]
+    principal_mode: str  # "principal" | "not_principal" | "none"
+    principal_raw: Any
+
+    def matches_action(self, action_lower: str) -> bool:
+        if self.has_not_action:
+            if action_lower in self.exact_actions:
+                return False
+            return not any(glob_matches(p, action_lower, case_sensitive=True) for p in self.action_patterns)
+        if action_lower in self.exact_actions:
+            return True
+        return any(glob_matches(p, action_lower, case_sensitive=True) for p in self.action_patterns)
+
+
+@dataclass(frozen=True)
+class _CompiledDoc:
+    by_service: dict[str, tuple[_CompiledStmt, ...]]
+    wildcard_stmts: tuple[_CompiledStmt, ...]
+
+    def candidates(self, service_lower: str) -> tuple[_CompiledStmt, ...]:
+        svc_stmts = self.by_service.get(service_lower)
+        if not svc_stmts:
+            return self.wildcard_stmts
+        if not self.wildcard_stmts:
+            return svc_stmts
+        return svc_stmts + self.wildcard_stmts
+
+
+def _compile_doc(doc: dict[str, Any]) -> _CompiledDoc:
+    by_service_lists: dict[str, list[_CompiledStmt]] = {}
+    wildcard_list: list[_CompiledStmt] = []
+
+    for stmt in statements_of(doc):
+        effect = stmt.get("Effect")
+        if effect not in ("Allow", "Deny"):
+            continue
+
+        raw_cond = stmt.get("Condition")
+        if raw_cond:
+            if _is_trivial_condition(raw_cond, effect):
+                if effect == "Deny":
+                    # Trivially avoidable Deny is no obstacle at all.
+                    continue
+                conditional = False
+            else:
+                conditional = True
+        else:
+            conditional = False
+
+        if "Action" in stmt:
+            has_not_action = False
+            raw_pats = [p.lower() for p in as_list(stmt["Action"]) if isinstance(p, str)]
+        elif "NotAction" in stmt:
+            has_not_action = True
+            raw_pats = [p.lower() for p in as_list(stmt["NotAction"]) if isinstance(p, str)]
+        else:
+            continue
+
+        exact_actions = frozenset(p for p in raw_pats if "*" not in p and "?" not in p)
+        wildcard_pats = tuple(p for p in raw_pats if "*" in p or "?" in p)
+
+        if "Resource" in stmt:
+            resource_mode = "resource"
+            resource_patterns = tuple(p for p in as_list(stmt["Resource"]) if isinstance(p, str))
+        elif "NotResource" in stmt:
+            resource_mode = "not_resource"
+            resource_patterns = tuple(p for p in as_list(stmt["NotResource"]) if isinstance(p, str))
+        else:
+            resource_mode = "none"
+            resource_patterns = ()
+
+        if "Principal" in stmt:
+            principal_mode = "principal"
+            principal_raw = stmt["Principal"]
+        elif "NotPrincipal" in stmt:
+            principal_mode = "not_principal"
+            principal_raw = stmt["NotPrincipal"]
+        else:
+            principal_mode = "none"
+            principal_raw = None
+
+        cstmt = _CompiledStmt(
+            effect=effect,
+            conditional=conditional,
+            has_not_action=has_not_action,
+            action_patterns=wildcard_pats if not has_not_action else tuple(raw_pats),
+            exact_actions=exact_actions,
+            resource_mode=resource_mode,
+            resource_patterns=resource_patterns,
+            principal_mode=principal_mode,
+            principal_raw=principal_raw,
+        )
+
+        if has_not_action:
+            wildcard_list.append(cstmt)
+            continue
+
+        services: set[str] = set()
+        is_wild = False
+        for pat in raw_pats:
+            if ":" in pat:
+                prefix = pat.split(":", 1)[0]
+                if "*" in prefix or "?" in prefix:
+                    is_wild = True
+                    break
+                services.add(prefix)
+            else:
+                is_wild = True
+                break
+        if is_wild or not raw_pats:
+            wildcard_list.append(cstmt)
+        else:
+            for svc in services:
+                by_service_lists.setdefault(svc, []).append(cstmt)
+
+    return _CompiledDoc(
+        by_service={k: tuple(v) for k, v in by_service_lists.items()},
+        wildcard_stmts=tuple(wildcard_list),
+    )
 
 
 def _expand_resource_pattern(pattern: str, principal: Principal) -> tuple[str, bool]:
     """Substitute ${aws:username} for users; replace other variables with * (uncertain)."""
     pat = pattern
     if principal.type == "user":
-        pat = _USERNAME_VAR_RE.sub(principal.name, pat)
+        pat = _USERNAME_VAR_RE.sub(lambda _m: principal.name, pat)
     if _VAR_RE.search(pat):
         return _VAR_RE.sub("*", pat), True
     return pat, False
 
 
 def _resource_matches(
-    stmt: dict[str, Any],
+    cstmt: _CompiledStmt,
     resource_arn: str,
     principal: Principal,
     *,
@@ -296,12 +513,11 @@ def _resource_matches(
     any_resource: bool,
 ) -> tuple[bool, bool]:
     """Return (matched, uncertain_coverage_or_variable)."""
-    effect = stmt.get("Effect")
+    effect = cstmt.effect
 
-    if "Resource" in stmt:
-        patterns = [p for p in as_list(stmt["Resource"]) if isinstance(p, str)]
+    if cstmt.resource_mode == "resource":
         uncertain_hit = False
-        for raw in patterns:
+        for raw in cstmt.resource_patterns:
             pat, has_var = _expand_resource_pattern(raw, principal)
             if not globs_overlap(pat, resource_arn, case_sensitive=True):
                 continue
@@ -311,7 +527,6 @@ def _resource_matches(
                         return True, False
                     uncertain_hit = True
                 else:
-                    # A partial or variable-based Deny does not help on any-resource checks.
                     if not has_var and glob_covers(pat, resource_arn, case_sensitive=True):
                         return True, False
             else:
@@ -320,11 +535,10 @@ def _resource_matches(
                 uncertain_hit = True
         return (True, True) if uncertain_hit else (False, False)
 
-    if "NotResource" in stmt:
-        patterns = [p for p in as_list(stmt["NotResource"]) if isinstance(p, str)]
+    if cstmt.resource_mode == "not_resource":
         any_overlap = False
         any_var_overlap = False
-        for raw in patterns:
+        for raw in cstmt.resource_patterns:
             pat, has_var = _expand_resource_pattern(raw, principal)
             if not has_var and glob_covers(pat, resource_arn, case_sensitive=True):
                 return False, False
@@ -340,33 +554,53 @@ def _resource_matches(
             return False, False
         return True, True
 
-    # Trust policies in AWS normally omit Resource.
     if is_resource_policy:
         return True, False
     return False, False
 
 
-def _principal_matches(stmt: dict[str, Any], principal: Principal) -> tuple[bool, bool]:
+def _assumed_role_match(val: str, principal: Principal) -> bool:
+    if principal.type != "role" or not val.startswith("arn:aws:sts::"):
+        return False
+    parts = val.split(":", 5)
+    if len(parts) < 6 or parts[4] != principal.account_id:
+        return False
+    res = parts[5]
+    if not res.startswith("assumed-role/"):
+        return False
+    sub = res.split("/")
+    return len(sub) >= 3 and sub[1] == principal.name
+
+
+def _principal_matches(cstmt: _CompiledStmt, principal: Principal) -> tuple[bool, bool]:
     """Return (direct_match, root_delegation_match) for a resource-policy statement."""
-    if "Principal" in stmt:
-        p = stmt["Principal"]
+    if cstmt.principal_mode == "principal":
+        p = cstmt.principal_raw
         if p == "*":
             return True, False
         if isinstance(p, dict):
             aws_vals = [v for v in as_list(p.get("AWS")) if isinstance(v, str)]
-            direct = ("*" in aws_vals) or (principal.arn in aws_vals)
+            direct = any(
+                v == "*" or v == principal.arn or _assumed_role_match(v, principal)
+                for v in aws_vals
+            )
             root_arn = f"arn:aws:iam::{principal.account_id}:root"
-            delegated = (not direct) and ((root_arn in aws_vals) or (principal.account_id in aws_vals))
+            delegated = (not direct) and (
+                (root_arn in aws_vals) or (principal.account_id in aws_vals)
+            )
             return direct, delegated
         return False, False
 
-    if "NotPrincipal" in stmt:
-        np = stmt["NotPrincipal"]
+    if cstmt.principal_mode == "not_principal":
+        np = cstmt.principal_raw
         if np == "*":
             return False, False
         if isinstance(np, dict):
             aws_vals = [v for v in as_list(np.get("AWS")) if isinstance(v, str)]
-            if "*" in aws_vals or principal.arn in aws_vals:
+            if any(
+                v == "*" or v == principal.arn or _assumed_role_match(v, principal)
+                for v in aws_vals
+            ):
                 return False, False
             return True, False
         return False, False
@@ -402,90 +636,106 @@ class _Flags:
         return Access.NO
 
 
-def _eval_identity_docs(
-    docs: list[dict[str, Any]],
-    action: str,
-    resource_arn: str,
-    principal: Principal,
-    *,
-    any_resource: bool,
-) -> _Flags:
-    flags = _Flags()
-    for doc in docs:
-        for stmt in statements_of(doc):
-            effect = stmt.get("Effect")
-            if effect not in ("Allow", "Deny"):
-                continue
-            if not _action_matches(stmt, action):
-                continue
-            matched, uncertain = _resource_matches(
-                stmt,
-                resource_arn,
-                principal,
-                is_resource_policy=False,
-                any_resource=any_resource,
-            )
-            if not matched:
-                continue
-            conditional = bool(stmt.get("Condition")) or uncertain
-            flags.record(effect, conditional)
-    return flags
-
-
-def _eval_resource_doc(
-    doc: dict[str, Any],
-    action: str,
-    resource_arn: str,
-    principal: Principal,
-    *,
-    any_resource: bool,
-) -> tuple[_Flags, _Flags]:
-    """Return (direct_flags, delegated_flags) for a resource policy."""
-    direct_flags = _Flags()
-    delegated_flags = _Flags()
-    for stmt in statements_of(doc):
-        effect = stmt.get("Effect")
-        if effect not in ("Allow", "Deny"):
-            continue
-        direct, delegated = _principal_matches(stmt, principal)
-        if not direct and not delegated:
-            continue
-        if not _action_matches(stmt, action):
-            continue
-        matched, uncertain = _resource_matches(
-            stmt,
-            resource_arn,
-            principal,
-            is_resource_policy=True,
-            any_resource=any_resource,
-        )
-        if not matched:
-            continue
-        conditional = bool(stmt.get("Condition")) or uncertain
-        if direct:
-            direct_flags.record(effect, conditional)
-        elif delegated:
-            delegated_flags.record(effect, conditional)
-    return direct_flags, delegated_flags
-
-
 class Evaluator:
     """Evaluates three-valued IAM access for principals over a snapshot."""
 
     def __init__(self, snapshot: Snapshot) -> None:
         self.snapshot = snapshot
         self._accounts: dict[str, Account] = {a.account_id: a for a in snapshot.accounts}
+        self._doc_cache: dict[int, tuple[dict[str, Any], _CompiledDoc]] = {}
         self._cache: dict[tuple[Any, ...], tuple[Principal, dict[str, Any] | None, Access]] = {}
 
-    def _raw_access(
-        self, principal: Principal, action: str, resource: Resource, elevated: bool
-    ) -> Access:
-        acct = self._accounts.get(principal.account_id)
-        any_res = resource.any_resource or (action.lower() in _ANY_RESOURCE_ACTIONS)
+    def _compile(self, doc: dict[str, Any]) -> _CompiledDoc:
+        did = id(doc)
+        entry = self._doc_cache.get(did)
+        if entry is not None and entry[0] is doc:
+            return entry[1]
+        compiled = _compile_doc(doc)
+        self._doc_cache[did] = (doc, compiled)
+        return compiled
 
-        id_flags = _eval_identity_docs(
+    def _eval_identity_docs(
+        self,
+        docs: list[dict[str, Any]],
+        action_lower: str,
+        service_lower: str,
+        resource_arn: str,
+        principal: Principal,
+        *,
+        any_resource: bool,
+    ) -> _Flags:
+        flags = _Flags()
+        for doc in docs:
+            for cstmt in self._compile(doc).candidates(service_lower):
+                if not cstmt.matches_action(action_lower):
+                    continue
+                matched, uncertain = _resource_matches(
+                    cstmt,
+                    resource_arn,
+                    principal,
+                    is_resource_policy=False,
+                    any_resource=any_resource,
+                )
+                if not matched:
+                    continue
+                flags.record(cstmt.effect, cstmt.conditional or uncertain)
+        return flags
+
+    def _eval_resource_doc(
+        self,
+        doc: dict[str, Any],
+        action_lower: str,
+        service_lower: str,
+        resource_arn: str,
+        principal: Principal,
+        *,
+        any_resource: bool,
+    ) -> tuple[_Flags, _Flags]:
+        """Return (direct_flags, delegated_flags) for a resource policy."""
+        direct_flags = _Flags()
+        delegated_flags = _Flags()
+        for cstmt in self._compile(doc).candidates(service_lower):
+            direct, delegated = _principal_matches(cstmt, principal)
+            if not direct and not delegated:
+                continue
+            if not cstmt.matches_action(action_lower):
+                continue
+            matched, uncertain = _resource_matches(
+                cstmt,
+                resource_arn,
+                principal,
+                is_resource_policy=True,
+                any_resource=any_resource,
+            )
+            if not matched:
+                continue
+            conditional = cstmt.conditional or uncertain
+            if direct:
+                direct_flags.record(cstmt.effect, conditional)
+            elif delegated:
+                delegated_flags.record(cstmt.effect, conditional)
+        return direct_flags, delegated_flags
+
+    def _raw_access(
+        self,
+        principal: Principal,
+        action: str,
+        resource: Resource,
+        elevated: bool,
+        ignore_scps: bool,
+    ) -> Access:
+        action_lower = action.lower()
+        if principal.account_id != resource.account_id and action_lower in _SAME_ACCOUNT_ONLY_KMS:
+            return Access.NO
+
+        service_lower = action_lower.split(":", 1)[0] if ":" in action_lower else ""
+        acct = self._accounts.get(principal.account_id)
+        any_res = resource.any_resource or (action_lower in _ANY_RESOURCE_ACTIONS)
+
+        id_flags = self._eval_identity_docs(
             [p.document for p in principal.policies],
-            action,
+            action_lower,
+            service_lower,
             resource.arn,
             principal,
             any_resource=any_res,
@@ -494,9 +744,10 @@ class Evaluator:
             id_flags.uncond_allow = True
 
         boundary_flags = (
-            _eval_identity_docs(
+            self._eval_identity_docs(
                 [principal.boundary],
-                action,
+                action_lower,
+                service_lower,
                 resource.arn,
                 principal,
                 any_resource=any_res,
@@ -508,11 +759,12 @@ class Evaluator:
         scp_uncond_deny = False
         scp_cond_deny = False
         scp_allow = Access.YES
-        if acct is not None and acct.org_member is True and acct.scps is not None:
+        if not ignore_scps and acct is not None and acct.org_member is True and acct.scps is not None:
             for level in acct.scps:
-                lvl_flags = _eval_identity_docs(
+                lvl_flags = self._eval_identity_docs(
                     level,
-                    action,
+                    action_lower,
+                    service_lower,
                     resource.arn,
                     principal,
                     any_resource=any_res,
@@ -522,9 +774,10 @@ class Evaluator:
                 scp_allow = min(scp_allow, lvl_flags.allow_level)
 
         if resource.policy is not None:
-            res_direct, res_deleg = _eval_resource_doc(
+            res_direct, res_deleg = self._eval_resource_doc(
                 resource.policy,
-                action,
+                action_lower,
+                service_lower,
                 resource.arn,
                 principal,
                 any_resource=any_res,
@@ -560,7 +813,7 @@ class Evaluator:
                     direct_grant = min(res_direct.allow_level, scp_allow)
                     deleg_grant = min(id_side, res_deleg.allow_level)
                     allow = max(direct_grant, deleg_grant)
-            elif resource.kind == "role" and action.lower() == "sts:assumerole":
+            elif resource.kind == "role" and action_lower == "sts:assumerole":
                 if resource.policy is None:
                     return Access.NO
                 direct_grant = min(res_direct.allow_level, scp_allow)
@@ -585,84 +838,24 @@ class Evaluator:
         action: str,
         resource: Resource,
         elevated: bool = False,
+        ignore_scps: bool = False,
     ) -> Access:
-        """Compute Access for principal performing action on resource, including guard-editing."""
+        """Compute Access for principal performing action on resource."""
         key = (
             id(principal),
             action.lower(),
             resource.arn,
             resource.account_id,
             resource.kind,
-            resource.guard_arn,
             resource.any_resource,
             id(resource.policy),
             elevated,
+            ignore_scps,
         )
         cached = self._cache.get(key)
         if cached is not None:
             return cached[2]
 
-        result = self._raw_access(principal, action, resource, elevated)
-
-        if result < Access.YES and resource.kind in _GUARD_ACTIONS:
-            put_action, del_action = _GUARD_ACTIONS[resource.kind]
-            guard_res = Resource(
-                arn=resource.guard_arn or resource.arn,
-                account_id=resource.account_id,
-                policy=resource.policy,
-                kind=resource.kind,
-            )
-
-            x_del = Access.NO
-            if del_action is not None and resource.policy is not None:
-                x_del = self._raw_access(principal, del_action, guard_res, elevated)
-                if x_del > Access.NO:
-                    no_pol_res = Resource(
-                        arn=resource.arn,
-                        account_id=resource.account_id,
-                        policy=None,
-                        kind=resource.kind,
-                        guard_arn=resource.guard_arn,
-                        any_resource=resource.any_resource,
-                    )
-                    after_del = self._raw_access(principal, action, no_pol_res, elevated)
-                    result = max(result, min(x_del, after_del))
-
-            x_put = self._raw_access(principal, put_action, guard_res, elevated)
-            if x_del > Access.NO and resource.policy is not None and x_put < x_del:
-                no_pol_guard = Resource(
-                    arn=guard_res.arn,
-                    account_id=guard_res.account_id,
-                    policy=None,
-                    kind=guard_res.kind,
-                )
-                x_put = max(
-                    x_put,
-                    min(x_del, self._raw_access(principal, put_action, no_pol_guard, elevated)),
-                )
-
-            if x_put > Access.NO:
-                allow_all_policy: dict[str, Any] = {
-                    "Version": "2012-10-17",
-                    "Statement": [
-                        {
-                            "Effect": "Allow",
-                            "Principal": {"AWS": principal.arn},
-                            "Action": _GUARD_ALLOW_ACTIONS[resource.kind],
-                            "Resource": "*",
-                        }
-                    ],
-                }
-                allow_res = Resource(
-                    arn=resource.arn,
-                    account_id=resource.account_id,
-                    policy=allow_all_policy,
-                    kind=resource.kind,
-                    guard_arn=resource.guard_arn,
-                    any_resource=resource.any_resource,
-                )
-                after_put = self._raw_access(principal, action, allow_res, elevated)
-                result = max(result, min(x_put, after_put))
-
+        result = self._raw_access(principal, action, resource, elevated, ignore_scps)
         self._cache[key] = (principal, resource.policy, result)
         return result

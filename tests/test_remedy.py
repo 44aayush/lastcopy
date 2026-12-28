@@ -5,12 +5,24 @@ from __future__ import annotations
 import copy
 import json
 import shlex
+import time
 
 from lastcopy.engine import analyze
-from lastcopy.model import ObjectLock, parse_snapshot
-from lastcopy.remedy import Fix, _apply_lock_vault, _apply_new_backup_vault, _apply_s3_object_lock, _apply_scp_deny_kms, plan_fixes
+from lastcopy.model import S3Store, parse_snapshot
+from lastcopy.remedy import (
+    _SEVERITY,
+    Fix,
+    Plan,
+    _apply_lock_vault,
+    _apply_new_backup_vault,
+    _apply_scp_deny_kms,
+    _build_candidates,
+    _collect_advice,
+    plan_fixes,
+)
 from tests.builders import (
     ACCT1,
+    ACCT2,
     account_dict,
     dynamo_dict,
     ebs_dict,
@@ -43,16 +55,6 @@ def _apply_fix_independently(snap, fix: Fix) -> None:
             if v.name == vault_name
         )
         _apply_lock_vault(snap, acct_id, vault_arn)
-    elif kind == "s3-object-lock":
-        acct_id, store_name = rest.split(":", 1)
-        store_arn = next(
-            s.arn
-            for a in snap.accounts
-            if a.account_id == acct_id
-            for s in a.stores
-            if s.name == store_name
-        )
-        _apply_s3_object_lock(snap, acct_id, store_arn)
     elif kind == "scp-deny-kms":
         _apply_scp_deny_kms(snap, rest)
     elif kind == "backup-vault":
@@ -88,7 +90,11 @@ def test_every_fix_matches_independent_reanalysis_and_input_unchanged() -> None:
                 s3_dict(
                     "locked-kms-bkt",
                     versioning="Enabled",
-                    object_lock={"mode": "COMPLIANCE", "days": 30},
+                    object_lock={
+                        "mode": "COMPLIANCE",
+                        "days": 30,
+                        "all_locked_until": "2027-01-27T00:00:00Z",
+                    },
                     kms_key_arn=cmk["arn"],
                 ),
                 dynamo_dict("tbl1", pitr=True),
@@ -139,7 +145,11 @@ def test_no_fix_offered_when_nothing_improves() -> None:
                 s3_dict(
                     "safe-bkt",
                     versioning="Enabled",
-                    object_lock={"mode": "COMPLIANCE", "days": 30},
+                    object_lock={
+                        "mode": "COMPLIANCE",
+                        "days": 30,
+                        "all_locked_until": "2027-01-27T00:00:00Z",
+                    },
                 )
             ],
         )
@@ -191,11 +201,11 @@ def test_compliance_lock_cautions_and_vault_lock_command() -> None:
     assert "billed" in vault_fix.caution.lower()
     assert "test" in vault_fix.caution.lower()
 
-    s3_fix = next(f for f in plan.fixes if f.id.startswith("s3-object-lock:"))
-    assert "retention period" in s3_fix.caution.lower()
+    s3_fix = next(f for f in plan.fixes if f.id == f"backup-vault:{ACCT1}:bkt1")
+    assert s3_fix.commands[0].startswith("aws s3api put-bucket-versioning ")
+    assert "grace period" in s3_fix.caution.lower()
     assert "billed" in s3_fix.caution.lower()
     assert "test" in s3_fix.caution.lower()
-    assert "s3 batch operations" in s3_fix.caution.lower()
 
 
 def test_hostile_store_name_quoted_in_commands() -> None:
@@ -223,10 +233,186 @@ def test_hostile_store_name_quoted_in_commands() -> None:
                 for tok in tokens
             )
             # And in the raw command string, the shell metacharacters must be single-quoted.
-            if "put-object-lock-configuration" in cmd or "put-bucket-versioning" in cmd:
+            if "put-bucket-versioning" in cmd:
                 assert shlex.quote(hostile_s3) in cmd
             if "create-backup-selection" in cmd:
                 sel_json = tokens[tokens.index("--backup-selection") + 1]
                 parsed = json.loads(sel_json)
                 assert parsed["IamRoleArn"] == "<BACKUP_ROLE_ARN>"
                 assert parsed["Resources"][0].endswith(hostile_rds)
+
+
+def test_no_object_lock_fix_and_s3_new_vault_enables_versioning_first() -> None:
+    raw = snapshot_dict(
+        account_dict(
+            ACCT1,
+            principals=[_admin_user()],
+            stores=[s3_dict("bkt", versioning="Off")],
+        )
+    )
+    snap = parse_snapshot(raw)
+    plan = plan_fixes(analyze(snap))
+    assert not any(f.id.startswith("s3-object-lock:") for f in plan.fixes)
+    assert len(plan.fixes) == 1
+    fix = plan.fixes[0]
+    assert fix.id == f"backup-vault:{ACCT1}:bkt"
+    assert fix.commands[0] == (
+        "aws s3api put-bucket-versioning --bucket bkt --versioning-configuration Status=Enabled"
+    )
+    assert "create-backup-vault" in fix.commands[1]
+
+    # Simulated apply also enables versioning first.
+    _apply_new_backup_vault(snap, ACCT1, "arn:aws:s3:::bkt", "v-new")
+    s3_store = snap.accounts[0].stores[0]
+    assert isinstance(s3_store, S3Store)
+    assert s3_store.versioning == "Enabled"
+
+
+def test_simulated_arns_use_store_region() -> None:
+    eu_ddb = dynamo_dict(
+        "eu-tbl",
+        ACCT1,
+        pitr=True,
+        arn=f"arn:aws:dynamodb:eu-west-1:{ACCT1}:table/eu-tbl",
+    )
+    raw = snapshot_dict(
+        account_dict(ACCT1, principals=[_admin_user()], stores=[eu_ddb])
+    )
+    snap = parse_snapshot(raw)
+    _apply_new_backup_vault(snap, ACCT1, eu_ddb["arn"], "v-eu")
+    assert snap.accounts[0].vaults[0].arn.startswith(f"arn:aws:backup:eu-west-1:{ACCT1}:")
+    assert snap.accounts[0].vaults[0].recovery_points[0].arn.startswith(
+        f"arn:aws:backup:eu-west-1:{ACCT1}:"
+    )
+    assert snap.accounts[0].keys[0].arn.startswith(f"arn:aws:kms:eu-west-1:{ACCT1}:")
+
+
+def _naive_plan_fixes(analysis, *, limit: int = 20) -> Plan:
+    sim_snap = copy.deepcopy(analysis.snapshot)
+    current = analyze(sim_snap, min_lock_days=analysis.min_lock_days)
+    chosen: list[Fix] = []
+    for _ in range(max(0, limit)):
+        candidates = _build_candidates(sim_snap, current)
+        if not candidates:
+            break
+        before_sev = sum(_SEVERITY[sr.verdict] for sr in current.stores)
+        best_tuple = None
+        best_cand = None
+        best_snap = None
+        best_analysis = None
+        best_changes = ()
+        for cand in candidates:
+            trial_snap = copy.deepcopy(sim_snap)
+            cand.apply_fn(trial_snap)
+            trial_analysis = analyze(trial_snap, min_lock_days=analysis.min_lock_days)
+            after_sev = sum(_SEVERITY[sr.verdict] for sr in trial_analysis.stores)
+            delta = before_sev - after_sev
+            if delta <= 0:
+                continue
+            changes = tuple(
+                (a.store.name, b.verdict, a.verdict)
+                for b, a in zip(current.stores, trial_analysis.stores)
+                if b.verdict != a.verdict
+            )
+            if not changes:
+                continue
+            score = (delta, -cand.priority, len(changes), cand.fix_id)
+            if best_tuple is None or (
+                (score[0], score[1], score[2]) > (best_tuple[0], best_tuple[1], best_tuple[2])
+                or (
+                    (score[0], score[1], score[2]) == (best_tuple[0], best_tuple[1], best_tuple[2])
+                    and cand.fix_id < best_tuple[3]
+                )
+            ):
+                best_tuple = score
+                best_cand = cand
+                best_snap = trial_snap
+                best_analysis = trial_analysis
+                best_changes = changes
+        if best_cand is None:
+            break
+        chosen.append(
+            Fix(
+                id=best_cand.fix_id,
+                title=best_cand.title,
+                why=best_cand.why,
+                changes=best_changes,
+                commands=best_cand.commands,
+                caution=best_cand.caution,
+            )
+        )
+        sim_snap = best_snap
+        current = best_analysis
+    return Plan(fixes=tuple(chosen), final_counts=current.counts(), advice=_collect_advice(current))
+
+
+def test_plan_fixes_matches_naive_full_reanalysis_on_mixed_snapshot() -> None:
+    cmk1 = key_dict("cmk1", ACCT1, manager="CUSTOMER", origin="AWS_KMS")
+    cmk2 = key_dict("cmk2", ACCT2, manager="CUSTOMER", origin="EXTERNAL")
+    rds1 = rds_dict("db1", ACCT1, automated_backup_days=7)
+    ebs1 = ebs_dict("vol1", ACCT1, kms_key_arn=cmk1["arn"])
+    s3_src = s3_dict("src-bkt", replicates_to=[{"arn": "arn:aws:s3:::dst-bkt", "complete": True}])
+    s3_dst = s3_dict("dst-bkt", versioning="Off")
+    ddb1 = dynamo_dict("tbl1", ACCT1, pitr=True)
+    rds2 = rds_dict("db2", ACCT2, kms_key_arn=cmk2["arn"])
+
+    raw = snapshot_dict(
+        account_dict(
+            ACCT1,
+            "prod",
+            org_member=True,
+            principals=[_admin_user()],
+            keys=[cmk1],
+            vaults=[vault_dict("v1", ACCT1, recovery_points=[rp_dict("rp1", rds1["arn"], ACCT1)])],
+            stores=[rds1, ebs1, s3_src, s3_dst, ddb1],
+        ),
+        account_dict(
+            ACCT2,
+            "other",
+            org_member=False,
+            principals=[user_dict("adm2", ACCT2, policies=[inline_policy("a", stmt("Allow", "*", "*"))])],
+            keys=[cmk2],
+            stores=[rds2],
+        ),
+    )
+    analysis = analyze(parse_snapshot(raw))
+    fast_plan = plan_fixes(analysis)
+    naive_plan = _naive_plan_fixes(analysis)
+
+    assert [f.id for f in fast_plan.fixes] == [f.id for f in naive_plan.fixes]
+    assert [f.changes for f in fast_plan.fixes] == [f.changes for f in naive_plan.fixes]
+    assert fast_plan.final_counts == naive_plan.final_counts
+    assert fast_plan.advice == naive_plan.advice
+
+
+def test_performance_plan_fixes_300_principals_10_pct_admins_100_rds_5_rps() -> None:
+    principals = [
+        user_dict(f"adm-{i}", ACCT1, policies=[inline_policy("a", stmt("Allow", "*", "*"))])
+        for i in range(30)
+    ] + [
+        user_dict(f"ro-{i}", ACCT1, policies=[inline_policy("r", stmt("Allow", "rds:Describe*", "*"))])
+        for i in range(270)
+    ]
+    stores = []
+    rps = []
+    for i in range(100):
+        st = rds_dict(f"db-{i}")
+        stores.append(st)
+        for j in range(5):
+            rps.append(rp_dict(f"rp-{i}-{j}", st["arn"]))
+    snap = parse_snapshot(
+        snapshot_dict(
+            account_dict(
+                ACCT1,
+                principals=principals,
+                vaults=[vault_dict("v1", recovery_points=rps)],
+                stores=stores,
+            )
+        )
+    )
+    t0 = time.monotonic()
+    analysis = analyze(snap)
+    plan = plan_fixes(analysis)
+    elapsed = time.monotonic() - t0
+    assert plan.final_counts["survives"] == 100
+    assert elapsed < 60.0

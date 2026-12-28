@@ -20,7 +20,7 @@ from moto import mock_aws  # noqa: E402
 
 from lastcopy.collect import CollectionError, POLICY, collect, run  # noqa: E402
 from lastcopy.engine import analyze  # noqa: E402
-from lastcopy.model import EbsStore, S3Store, parse_snapshot  # noqa: E402
+from lastcopy.model import EbsStore, S3Replica, S3Store, parse_snapshot  # noqa: E402
 
 _OP_TO_IAM: dict[tuple[str, str], str] = {
     ("s3", "ListBuckets"): "s3:ListAllMyBuckets",
@@ -265,11 +265,13 @@ def test_collect_full_moto_estate_and_analyze() -> None:
     assert alice.access_keys == 1
     assert alice.console_password is True
     assert alice.mfa is False
+    assert alice.groups == [f"arn:aws:iam::{acct_id}:group/ops-group"]
     assert any(pol.name.startswith("ops-group/") for pol in alice.policies)
 
     reader = next(p for p in acct.principals if p.name == "reader")
     assert reader.access_keys == 0
     assert reader.console_password is False
+    assert reader.groups == []
 
     ver_bkt = next(s for s in acct.stores if isinstance(s, S3Store) and s.name == "versioned-bkt")
     assert ver_bkt.kms_key_arn == key_arn
@@ -283,8 +285,7 @@ def test_collect_full_moto_estate_and_analyze() -> None:
     verdicts = {sr.store.name: sr for sr in analysis.stores}
     assert verdicts["versioned-bkt"].verdict == "erasable"
     assert verdicts["versioned-bkt"].no_backup is False
-    assert verdicts["locked-bkt"].verdict == "survives"
-    assert verdicts["locked-bkt"].basis == "immutable"
+    assert verdicts["locked-bkt"].verdict == "conditional"
     assert verdicts["app-db"].verdict == "erasable"
     assert verdicts["orders"].verdict == "erasable"
     assert verdicts[vol_id].verdict == "erasable"
@@ -686,6 +687,7 @@ def test_stubbed_org_scps_locks_pagination_kms_and_fallbacks() -> None:
 
     # Organizations SCP levels: root -> OU -> account
     assert a.org_member is True
+    assert a.management_account_id == "999999999999"
     assert a.scps is not None
     assert len(a.scps) == 3
 
@@ -708,7 +710,7 @@ def test_stubbed_org_scps_locks_pagination_kms_and_fallbacks() -> None:
     eu_bkt = next(s for s in a.stores if isinstance(s, S3Store) and s.name == "eu-bkt")
     assert eu_bkt.mfa_delete is True
     assert eu_bkt.object_lock is None
-    assert eu_bkt.replicates_to == ["arn:aws:s3:::dr-bkt"]
+    assert eu_bkt.replicates_to == [S3Replica(arn="arn:aws:s3:::dr-bkt", complete=False)]
     assert any("eu-bkt" in w and "default retention" in w.lower() for w in snap.warnings)
 
     yr_bkt = next(s for s in a.stores if isinstance(s, S3Store) and s.name == "yr-bkt")
@@ -1481,3 +1483,44 @@ def test_dynamodb_key_kept_while_encryption_changes(status: str) -> None:
     raw = collect(ss, ["us-east-1"])
 
     assert raw["accounts"][0]["stores"][0]["kms_key_arn"] == key_arn
+
+
+def test_empty_scp_level_sets_scps_null_with_warning() -> None:
+    ss = _new_stub_session()
+    acct = "111111111111"
+    _setup_minimal_iam(ss, acct=acct)
+    ss.client("organizations", "us-east-1")
+    org_s = ss.stubbers[("organizations", "us-east-1")]
+    org_s.add_response(
+        "describe_organization",
+        {"Organization": {"Id": "o-org", "MasterAccountId": "999999999999"}},
+    )
+    org_s.add_response(
+        "list_parents",
+        {"Parents": [{"Id": "r-root1", "Type": "ROOT"}]},
+        {"ChildId": acct},
+    )
+    org_s.add_response(
+        "list_policies_for_target",
+        {"Policies": []},
+        {"TargetId": "r-root1", "Filter": "SERVICE_CONTROL_POLICY"},
+    )
+    for service, operation, key in (
+        ("kms", "list_keys", "Keys"),
+        ("s3", "list_buckets", "Buckets"),
+        ("rds", "describe_db_instances", "DBInstances"),
+        ("dynamodb", "list_tables", "TableNames"),
+        ("ec2", "describe_volumes", "Volumes"),
+        ("backup", "list_backup_vaults", "BackupVaultList"),
+    ):
+        ss.client(service, "us-east-1")
+        ss.stubbers[(service, "us-east-1")].add_response(operation, {key: []})
+
+    raw = collect(ss, ["us-east-1"])
+    a = raw["accounts"][0]
+    assert a["org_member"] is True
+    assert a["management_account_id"] == "999999999999"
+    assert a["scps"] is None
+    assert any("empty" in w.lower() for w in raw["warnings"])
+    snap = parse_snapshot(raw)
+    assert snap.accounts[0].scps is None

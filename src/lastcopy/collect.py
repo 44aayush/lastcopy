@@ -350,9 +350,12 @@ def _collect_iam(
                 seen_managed.add(entry["arn"])
                 pols.append(entry)
 
+        user_groups: list[str] | None = []
+        seen_group_arns: set[str] = set()
         for gname in u.get("GroupList", []):
             grp = groups_by_name.get(gname)
             if grp is None:
+                user_groups = None
                 warnings.append(
                     f"IAM group {gname} for user {uname} was not returned by GetAccountAuthorizationDetails; treating as conditional allow"
                 )
@@ -364,6 +367,14 @@ def _collect_iam(
                     }
                 )
                 continue
+            g_arn = grp.get("Arn")
+            if user_groups is not None:
+                if isinstance(g_arn, str) and g_arn:
+                    if g_arn not in seen_group_arns:
+                        seen_group_arns.add(g_arn)
+                        user_groups.append(g_arn)
+                else:
+                    user_groups = None
             for gp in grp.get("GroupPolicyList", []):
                 doc = _decode_policy_doc(gp.get("PolicyDocument"))
                 if doc is None:
@@ -416,6 +427,7 @@ def _collect_iam(
                 "type": "user",
                 "name": uname,
                 "policies": pols,
+                "groups": user_groups,
                 "boundary": boundary,
                 "trust": None,
                 "access_keys": access_keys,
@@ -456,6 +468,7 @@ def _collect_iam(
                 "type": "role",
                 "name": rname,
                 "policies": pols,
+                "groups": None,
                 "boundary": boundary,
                 "trust": trust,
                 "access_keys": 0,
@@ -472,21 +485,21 @@ def _collect_organizations(
     account_id: str,
     warnings: list[str],
     error_types: tuple[type[Exception], ...],
-) -> tuple[bool | None, list[list[dict[str, Any]]] | None]:
+) -> tuple[bool | None, str | None, list[list[dict[str, Any]]] | None]:
     try:
         desc = org.describe_organization()
     except (*error_types, NotImplementedError) as exc:
         code = _error_code(exc)
         if code == "AWSOrganizationsNotInUseException":
-            return False, None
+            return False, None, None
         warnings.append(
             f"Organizations DescribeOrganization failed ({code}); SCPs not collected and results may over-report"
         )
-        return None, None
+        return None, None, None
 
-    master_id = (desc.get("Organization") or {}).get("MasterAccountId")
+    master_id = (desc.get("Organization") or {}).get("MasterAccountId") or None
     if master_id == account_id:
-        return False, None
+        return False, master_id, None
 
     org_member = True
     try:
@@ -517,6 +530,11 @@ def _collect_organizations(
                 TargetId=target_id,
                 Filter="SERVICE_CONTROL_POLICY",
             )
+            if not pol_summaries:
+                warnings.append(
+                    f"Organizations SCP list for target {target_id} came back empty; SCPs set to null and results may over-report"
+                )
+                return org_member, master_id, None
             level_docs: list[dict[str, Any]] = []
             for summary in pol_summaries:
                 pol_resp = org.describe_policy(PolicyId=summary["Id"])
@@ -526,12 +544,12 @@ def _collect_organizations(
                     raise CollectionError(f"Unparseable SCP document for policy {summary['Id']}")
                 level_docs.append(doc)
             scps.append(level_docs)
-        return org_member, scps
+        return org_member, master_id, scps
     except (*error_types, CollectionError, NotImplementedError) as exc:
         warnings.append(
             f"Organizations SCP collection failed ({_error_code(exc)}); SCPs set to null and results may over-report"
         )
-        return org_member, None
+        return org_member, master_id, None
 
 
 def _fetch_kms_key_entry(
@@ -742,7 +760,8 @@ def _collect_s3(
                 warnings.append(f"S3 GetBucketPolicy failed for bucket {bname}: {code}")
                 policy_doc = _unreadable_resource_doc()
 
-        replicates_to: list[str] = []
+        replicates_to: list[dict[str, Any]] = []
+        seen_reps: set[str] = set()
         try:
             rep_cfg = s3.get_bucket_replication(Bucket=bname).get(
                 "ReplicationConfiguration", {}
@@ -757,8 +776,9 @@ def _collect_s3(
                         if dest_bucket.startswith("arn:")
                         else f"arn:aws:s3:::{dest_bucket}"
                     )
-                    if dest_arn not in replicates_to:
-                        replicates_to.append(dest_arn)
+                    if dest_arn not in seen_reps:
+                        seen_reps.add(dest_arn)
+                        replicates_to.append({"arn": dest_arn, "complete": False})
         except (*error_types, NotImplementedError) as exc:
             code = _error_code(exc)
             if code != "ReplicationConfigurationNotFoundError":
@@ -1319,7 +1339,7 @@ def collect(
     warnings: list[str] = []
     principals = _collect_iam(get_client("iam", default_region), warnings, error_types)
 
-    org_member, scps = _collect_organizations(
+    org_member, management_account_id, scps = _collect_organizations(
         get_client("organizations", "us-east-1"), account_id, warnings, error_types
     )
 
@@ -1449,6 +1469,7 @@ def collect(
                 "account_id": account_id,
                 "name": account_id,
                 "org_member": org_member,
+                "management_account_id": management_account_id,
                 "scps": scps,
                 "principals": principals,
                 "keys": keys,

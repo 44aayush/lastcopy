@@ -10,6 +10,7 @@ from lastcopy.model import (
     DynamoStore,
     EbsStore,
     RdsStore,
+    S3Replica,
     S3Store,
     SnapshotError,
     account_of,
@@ -22,11 +23,15 @@ from tests.builders import (
     account_dict,
     dynamo_dict,
     ebs_dict,
+    inline_policy,
     key_dict,
+    policy_doc,
     rds_dict,
+    role_dict,
     rp_dict,
     s3_dict,
     snapshot_dict,
+    stmt,
     user_dict,
     vault_dict,
 )
@@ -74,8 +79,14 @@ def test_least_safe_defaults_for_missing_optional_fields() -> None:
         "accounts": [
             {
                 "account_id": ACCT1,
+                "principals": [user_dict("alice")],
                 "stores": [
-                    {"type": "s3", "arn": "arn:aws:s3:::bkt"},
+                    {
+                        "type": "s3",
+                        "arn": "arn:aws:s3:::bkt",
+                        "object_lock": {"mode": "COMPLIANCE", "days": 30},
+                        "replicates_to": [{"arn": "arn:aws:s3:::rep"}],
+                    },
                     {"type": "rds", "arn": "arn:aws:rds:us-east-1:111111111111:db:db1"},
                     {"type": "dynamodb", "arn": "arn:aws:dynamodb:us-east-1:111111111111:table/t1"},
                     {"type": "ebs", "arn": "arn:aws:ec2:us-east-1:111111111111:volume/vol-1"},
@@ -85,11 +96,16 @@ def test_least_safe_defaults_for_missing_optional_fields() -> None:
         ],
     }
     snap = parse_snapshot(raw)
-    s3, rds, ddb, ebs = snap.accounts[0].stores
+    acct = snap.accounts[0]
+    assert acct.management_account_id is None
+    assert acct.principals[0].groups is None
+    s3, rds, ddb, ebs = acct.stores
     assert isinstance(s3, S3Store)
     assert s3.versioning == "Off"
     assert s3.mfa_delete is False
-    assert s3.object_lock is None
+    assert s3.object_lock is not None
+    assert s3.object_lock.all_locked_until is None
+    assert s3.replicates_to == [S3Replica(arn="arn:aws:s3:::rep", complete=False)]
     assert isinstance(rds, RdsStore)
     assert rds.deletion_protection is False
     assert rds.automated_backup_days == 0
@@ -98,7 +114,7 @@ def test_least_safe_defaults_for_missing_optional_fields() -> None:
     assert ddb.pitr is False
     assert isinstance(ebs, EbsStore)
     assert ebs.snapshots == []
-    assert snap.accounts[0].vaults[0].locked is False
+    assert acct.vaults[0].locked is False
 
 
 @pytest.mark.parametrize(
@@ -155,3 +171,123 @@ def test_merge_snapshots_rejects_duplicate_account() -> None:
     s2 = parse_snapshot(snapshot_dict(account_dict(ACCT1, "a1-dup")))
     with pytest.raises(SnapshotError):
         merge_snapshots([s1, s2])
+
+
+def test_duplicate_account_id_within_snapshot_rejected() -> None:
+    raw = snapshot_dict(account_dict(ACCT1, "a1"), account_dict(ACCT1, "a1-dup"))
+    with pytest.raises(SnapshotError, match="duplicate"):
+        parse_snapshot(raw)
+
+
+def test_non_commercial_partition_arn_rejected() -> None:
+    raw = snapshot_dict(
+        account_dict(
+            ACCT1,
+            principals=[
+                user_dict("alice") | {"arn": f"arn:aws-us-gov:iam::{ACCT1}:user/alice"}
+            ],
+        )
+    )
+    with pytest.raises(SnapshotError, match="arn:aws:"):
+        parse_snapshot(raw)
+
+    raw_cn = snapshot_dict(
+        account_dict(
+            ACCT1,
+            principals=[user_dict("alice")],
+            stores=[s3_dict("bkt", kms_key_arn=f"arn:aws-cn:kms:cn-north-1:{ACCT1}:key/k1")],
+        )
+    )
+    with pytest.raises(SnapshotError, match="arn:aws:"):
+        parse_snapshot(raw_cn)
+
+
+def test_malformed_policy_statements_and_fields_rejected() -> None:
+    base_pol = {"Version": "2012-10-17", "Statement": ["not-an-object"]}
+    with pytest.raises(SnapshotError, match="Statement"):
+        parse_snapshot(
+            snapshot_dict(
+                account_dict(
+                    ACCT1,
+                    principals=[user_dict("a", policies=[{"name": "p", "arn": None, "document": base_pol}])],
+                )
+            )
+        )
+
+    for bad_stmt in (
+        {"Effect": "Allow", "Action": 123, "Resource": "*"},
+        {"Effect": "Allow", "Action": "*", "Resource": [123]},
+        {"Effect": "Allow", "Principal": ["*"], "Action": "*", "Resource": "*"},
+        {"Effect": "Allow", "Principal": {"AWS": 123}, "Action": "*", "Resource": "*"},
+    ):
+        with pytest.raises(SnapshotError):
+            parse_snapshot(
+                snapshot_dict(
+                    account_dict(
+                        ACCT1,
+                        principals=[user_dict("a", policies=[inline_policy("p", bad_stmt)])],
+                    )
+                )
+            )
+
+
+def test_oversized_policy_over_256kb_rejected() -> None:
+    huge_doc = policy_doc(stmt("Allow", "s3:GetObject", "arn:aws:s3:::bkt/" + ("a" * (256 * 1024 + 100))))
+    raw = snapshot_dict(
+        account_dict(
+            ACCT1,
+            principals=[user_dict("a", policies=[{"name": "huge", "arn": None, "document": huge_doc}])],
+        )
+    )
+    with pytest.raises(SnapshotError, match="256 KB"):
+        parse_snapshot(raw)
+
+
+def test_empty_scp_level_rejected() -> None:
+    raw = snapshot_dict(
+        account_dict(
+            ACCT1,
+            org_member=True,
+            scps=[[policy_doc(stmt("Allow", "*", "*"))], []],
+            principals=[user_dict("alice")],
+        )
+    )
+    with pytest.raises(SnapshotError, match="SCP level"):
+        parse_snapshot(raw)
+
+
+def test_account_with_stores_vaults_or_keys_and_no_principals_rejected() -> None:
+    slr = role_dict(
+        "AWSServiceRoleForS3",
+        ACCT1,
+        arn=f"arn:aws:iam::{ACCT1}:role/aws-service-role/s3.amazonaws.com/AWSServiceRoleForS3",
+    )
+    for extra in (
+        {"stores": [s3_dict("bkt")]},
+        {"vaults": [vault_dict("v1")]},
+        {"keys": [key_dict("k1")]},
+    ):
+        with pytest.raises(SnapshotError, match="no principals"):
+            parse_snapshot(snapshot_dict(account_dict(ACCT1, principals=[slr], **extra)))
+
+    # Account with no stores, vaults, keys and no principals is allowed.
+    snap = parse_snapshot(snapshot_dict(account_dict(ACCT1, principals=[])))
+    assert len(snap.accounts) == 1
+
+
+def test_unrepresentable_utc_datetime_rejected() -> None:
+    raw = snapshot_dict(account_dict(ACCT1), collected_at="0001-01-01T00:00:00+23:00")
+    with pytest.raises(SnapshotError, match="UTC"):
+        parse_snapshot(raw)
+
+
+def test_replicates_to_requires_objects() -> None:
+    raw = snapshot_dict(
+        account_dict(
+            ACCT1,
+            principals=[user_dict("alice")],
+            stores=[s3_dict("bkt", replicates_to=["arn:aws:s3:::other"])],  # type: ignore[list-item]
+        )
+    )
+    with pytest.raises(SnapshotError, match="replicates_to"):
+        parse_snapshot(raw)

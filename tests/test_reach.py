@@ -6,7 +6,7 @@ import time
 
 from lastcopy.iam import Access, Evaluator, Resource
 from lastcopy.model import parse_snapshot
-from lastcopy.reach import compute_reach
+from lastcopy.reach import compute_reach, synthetic_admin
 from tests.builders import (
     ACCT1,
     ACCT2,
@@ -25,6 +25,10 @@ from tests.builders import (
 
 def _fh_map(reach, start_arn: str) -> dict[tuple[str, bool], object]:
     return {(fh.principal.arn, fh.elevated): fh for fh in reach[start_arn]}
+
+
+def _fh_full_map(reach, start_arn: str) -> dict[tuple[str, bool, bool], object]:
+    return {(fh.principal.arn, fh.elevated, fh.ignore_scps): fh for fh in reach[start_arn]}
 
 
 def test_assume_role_same_and_cross_account_and_trust_condition() -> None:
@@ -328,3 +332,193 @@ def test_300_principal_performance() -> None:
     elapsed = time.monotonic() - t0
     assert len(reach) == 300
     assert elapsed < 10.0
+
+
+def test_excluded_control_plane_starting_roles_still_reachable() -> None:
+    r_backup = role_dict(
+        "backup-svc",
+        ACCT1,
+        trust=trust_service("backup.amazonaws.com"),
+        policies=[inline_policy("p", stmt("Allow", "s3:*", "*"))],
+    )
+    r_ec2 = role_dict(
+        "ec2-svc",
+        ACCT1,
+        trust=trust_service("ec2.amazonaws.com"),
+    )
+    u_rewriter = user_dict(
+        "rewriter",
+        ACCT1,
+        policies=[inline_policy("p", stmt("Allow", "iam:UpdateAssumeRolePolicy", r_backup["arn"]))],
+    )
+    snap = parse_snapshot(
+        snapshot_dict(account_dict(ACCT1, principals=[r_backup, r_ec2, u_rewriter]))
+    )
+    reach = compute_reach(snap, Evaluator(snap))
+    assert r_backup["arn"] not in reach
+    assert r_ec2["arn"] in reach
+    assert (r_backup["arn"], False) in _fh_map(reach, u_rewriter["arn"])
+
+
+def test_pass_role_expanded_services() -> None:
+    cases = [
+        ("cloudformation", "cloudformation.amazonaws.com", ["cloudformation:CreateStack"]),
+        ("ecs", "ecs-tasks.amazonaws.com", ["ecs:RegisterTaskDefinition", "ecs:RunTask"]),
+        ("glue", "glue.amazonaws.com", ["glue:CreateJob", "glue:StartJobRun"]),
+        ("codebuild", "codebuild.amazonaws.com", ["codebuild:CreateProject", "codebuild:StartBuild"]),
+        ("sagemaker", "sagemaker.amazonaws.com", ["sagemaker:CreateNotebookInstance"]),
+        ("states", "states.amazonaws.com", ["states:CreateStateMachine", "states:StartExecution"]),
+        ("ssm", "ssm.amazonaws.com", ["ssm:StartAutomationExecution"]),
+    ]
+    principals = []
+    for tag, svc, acts in cases:
+        principals.append(
+            user_dict(
+                f"u-{tag}",
+                ACCT1,
+                policies=[inline_policy("p", stmt("Allow", ["iam:PassRole", *acts], "*"))],
+            )
+        )
+        principals.append(role_dict(f"r-{tag}", ACCT1, trust=trust_service(svc)))
+    snap = parse_snapshot(snapshot_dict(account_dict(ACCT1, principals=principals)))
+    reach = compute_reach(snap, Evaluator(snap))
+    for tag, _, _ in cases:
+        u_arn = f"arn:aws:iam::{ACCT1}:user/u-{tag}"
+        r_arn = f"arn:aws:iam::{ACCT1}:role/r-{tag}"
+        assert _fh_map(reach, u_arn)[(r_arn, False)].access == Access.YES
+
+
+def test_hijack_running_code_edges() -> None:
+    cases = [
+        ("lam", "lambda.amazonaws.com", "lambda:UpdateFunctionCode"),
+        ("ssm-cmd", "ec2.amazonaws.com", "ssm:SendCommand"),
+        ("ssm-sess", "ec2.amazonaws.com", "ssm:StartSession"),
+        ("ecs-exec", "ecs-tasks.amazonaws.com", "ecs:ExecuteCommand"),
+        ("cfn-upd", "cloudformation.amazonaws.com", "cloudformation:UpdateStack"),
+        ("glue-upd", "glue.amazonaws.com", "glue:UpdateJob"),
+        ("cb-upd", "codebuild.amazonaws.com", "codebuild:UpdateProject"),
+    ]
+    principals = []
+    for tag, svc, act in cases:
+        principals.append(
+            user_dict(f"u-{tag}", ACCT1, policies=[inline_policy("p", stmt("Allow", act, "*"))])
+        )
+        principals.append(role_dict(f"r-{tag}", ACCT1, trust=trust_service(svc)))
+    snap = parse_snapshot(snapshot_dict(account_dict(ACCT1, principals=principals)))
+    reach = compute_reach(snap, Evaluator(snap))
+    for tag, _, _ in cases:
+        u_arn = f"arn:aws:iam::{ACCT1}:user/u-{tag}"
+        r_arn = f"arn:aws:iam::{ACCT1}:role/r-{tag}"
+        assert _fh_map(reach, u_arn)[(r_arn, False)].access == Access.MAYBE
+
+
+def test_group_set_default_version_and_add_user_to_group_elevation() -> None:
+    grp_arn = f"arn:aws:iam::{ACCT1}:group/devs"
+    cust_pol_arn = f"arn:aws:iam::{ACCT1}:policy/AppPol"
+
+    u_grp_known = user_dict(
+        "grp-known",
+        ACCT1,
+        groups=[grp_arn],
+        policies=[inline_policy("p", stmt("Allow", "iam:PutGroupPolicy", grp_arn))],
+    )
+    u_grp_null = user_dict(
+        "grp-null",
+        ACCT1,
+        groups=None,
+        policies=[inline_policy("p", stmt("Allow", "iam:PutGroupPolicy", grp_arn))],
+    )
+    u_set_def = user_dict(
+        "set-def",
+        ACCT1,
+        policies=[
+            inline_policy("p", stmt("Allow", "iam:SetDefaultPolicyVersion", cust_pol_arn)),
+            inline_policy("app", stmt("Allow", "s3:GetObject", "*"), arn=cust_pol_arn),
+        ],
+    )
+    u_add_grp = user_dict(
+        "add-grp",
+        ACCT1,
+        policies=[inline_policy("p", stmt("Allow", "iam:AddUserToGroup", "*"))],
+    )
+
+    snap = parse_snapshot(
+        snapshot_dict(account_dict(ACCT1, principals=[u_grp_known, u_grp_null, u_set_def, u_add_grp]))
+    )
+    reach = compute_reach(snap, Evaluator(snap))
+    assert _fh_map(reach, u_grp_known["arn"])[(u_grp_known["arn"], True)].access == Access.YES
+    assert _fh_map(reach, u_grp_null["arn"])[(u_grp_null["arn"], True)].access == Access.MAYBE
+    assert _fh_map(reach, u_set_def["arn"])[(u_set_def["arn"], True)].access == Access.MAYBE
+    assert _fh_map(reach, u_add_grp["arn"])[(u_add_grp["arn"], True)].access == Access.MAYBE
+
+
+def test_synthetic_admin_never_starting_and_reachable_via_create_or_free_self() -> None:
+    syn = synthetic_admin(ACCT1)
+    assert syn.arn == f"arn:aws:iam::{ACCT1}:user/lastcopy-synthetic-admin"
+    assert syn.name == f"new admin in {ACCT1}"
+
+    u_create = user_dict(
+        "creator",
+        ACCT1,
+        policies=[
+            inline_policy(
+                "p",
+                stmt(
+                    "Allow",
+                    ["iam:CreateUser", "iam:AttachUserPolicy", "iam:CreateAccessKey"],
+                    f"arn:aws:iam::{ACCT1}:user/new-*",
+                ),
+            )
+        ],
+    )
+    u_free = user_dict(
+        "freer",
+        ACCT1,
+        policies=[
+            inline_policy(
+                "p",
+                stmt("Allow", "*", "*"),
+                stmt("Deny", "rds:DeleteDBSnapshot", "*"),
+            )
+        ],
+        boundary=policy_doc(stmt("Allow", "iam:*", "*")),
+    )
+    snap = parse_snapshot(snapshot_dict(account_dict(ACCT1, principals=[u_create, u_free])))
+    reach = compute_reach(snap, Evaluator(snap))
+    assert syn.arn not in reach
+    assert _fh_map(reach, u_create["arn"])[(syn.arn, False)].access == Access.YES
+    assert _fh_map(reach, u_free["arn"])[(syn.arn, False)].access == Access.YES
+
+
+def test_lift_scps_through_management_account() -> None:
+    mgmt_id = "333333333333"
+    u_mgmt = user_dict(
+        "mgmt-admin",
+        mgmt_id,
+        policies=[inline_policy("admin", stmt("Allow", "*", "*"))],
+    )
+    r_member = role_dict(
+        "member-ops",
+        ACCT1,
+        trust=trust_account(mgmt_id),
+        policies=[inline_policy("s3", stmt("Allow", "s3:*", "*"))],
+    )
+    snap = parse_snapshot(
+        snapshot_dict(
+            account_dict(mgmt_id, "mgmt", org_member=False, principals=[u_mgmt]),
+            account_dict(
+                ACCT1,
+                "member",
+                org_member=True,
+                management_account_id=mgmt_id,
+                scps=[[policy_doc(stmt("Allow", "*", "*"), stmt("Deny", "s3:*", "*"))]],
+                principals=[r_member],
+            ),
+        )
+    )
+    reach = compute_reach(snap, Evaluator(snap))
+    fhs = _fh_full_map(reach, u_mgmt["arn"])
+    assert (r_member["arn"], False, True) in fhs
+    fh = fhs[(r_member["arn"], False, True)]
+    assert fh.access == Access.YES
+    assert any("lifts SCPs" in s for s in fh.steps)

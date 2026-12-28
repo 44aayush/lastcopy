@@ -7,6 +7,7 @@
       "account_id": "111111111111",
       "name": "riverside-clinic-prod",
       "org_member": true,
+      "management_account_id": "333333333333",
       "scps": [
         [
           {
@@ -388,6 +389,23 @@
               "kms_key_arn": "arn:aws:kms:us-east-1:111111111111:key/lastcopy-aws-backup"
             }
           ]
+        },
+        {
+          "arn": "arn:aws:backup:us-east-1:111111111111:backup-vault:lastcopy-locked-website-assets",
+          "name": "lastcopy-locked-website-assets",
+          "locked": true,
+          "lock_date": "2026-12-27T00:00:00Z",
+          "min_retention_days": 30,
+          "policy": null,
+          "recovery_points": [
+            {
+              "arn": "arn:aws:backup:us-east-1:111111111111:recovery-point:lastcopy-website-assets",
+              "resource_arn": "arn:aws:s3:::website-assets",
+              "created_at": "2026-12-28T00:00:00Z",
+              "delete_at": "2027-01-27T00:00:00Z",
+              "kms_key_arn": "arn:aws:kms:us-east-1:111111111111:key/lastcopy-aws-backup"
+            }
+          ]
         }
       ],
       "stores": [
@@ -431,7 +449,8 @@
           "mfa_delete": false,
           "object_lock": {
             "mode": "COMPLIANCE",
-            "days": 30
+            "days": 30,
+            "all_locked_until": "2027-11-01T00:00:00Z"
           },
           "policy": null,
           "replicates_to": []
@@ -445,7 +464,8 @@
           "mfa_delete": false,
           "object_lock": {
             "mode": "COMPLIANCE",
-            "days": 365
+            "days": 365,
+            "all_locked_until": "2027-11-01T00:00:00Z"
           },
           "policy": null,
           "replicates_to": []
@@ -457,10 +477,7 @@
           "kms_key_arn": null,
           "versioning": "Enabled",
           "mfa_delete": false,
-          "object_lock": {
-            "mode": "COMPLIANCE",
-            "days": 30
-          },
+          "object_lock": null,
           "policy": null,
           "replicates_to": []
         }
@@ -470,6 +487,7 @@
       "account_id": "222222222222",
       "name": "riverside-clinic-backup",
       "org_member": true,
+      "management_account_id": "333333333333",
       "scps": null,
       "principals": [
         {
