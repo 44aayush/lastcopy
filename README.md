@@ -132,4 +132,10 @@ uv run --with pytest python -m pytest -q                                      # 
 uv run --with pytest --with 'moto[all]' --with boto3 python -m pytest -q      # everything
 ```
 
+CI also scans every commit's file changes for secrets with [gitleaks](https://github.com/gitleaks/gitleaks). To run the same scan before you push, install gitleaks and run:
+
+```sh
+gitleaks git --redact --log-opts="--full-history --all -m" .
+```
+
 MIT licence. To report a security problem, see [SECURITY.md](SECURITY.md).
