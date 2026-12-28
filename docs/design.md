@@ -42,6 +42,7 @@ Aurora clusters, EFS, FSx, Redshift; other clouds; applying fixes; data-plane da
 
 ```
 { "schema_version": 1, "collected_at": ISO-8601 UTC, "warnings": [str],
+  "regions": [str],                         // regions that were scanned
   "accounts": [ {
     "account_id": "111111111111", "name": str,
     "org_member": true | false | null,      // true = a member account that SCPs apply to
@@ -50,7 +51,7 @@ Aurora clusters, EFS, FSx, Redshift; other clouds; applying fixes; data-plane da
     "principals": [ { "arn", "type": "user"|"role", "name",
         "policies": [ {"name", "arn": str|null, "document": policy} ],   // inline, attached and group policies
         "groups": [group arn] | null,        // users only; null = not collected
-        "boundary": policy|null, "trust": policy|null,
+        "boundary": policy|null, "boundary_arn": str|null, "trust": policy|null,
         "access_keys": int, "console_password": bool, "mfa": bool|null } ],
     "keys": [ { "arn", "manager": "CUSTOMER"|"AWS", "origin": "AWS_KMS"|"EXTERNAL"|..., "policy": policy|null } ],
     "vaults": [ { "arn", "name", "locked": bool, "lock_date": ISO|null, "min_retention_days": int|null, "policy": policy|null,
@@ -63,7 +64,7 @@ STORE is one of (all have "type", "arn", "name", "kms_key_arn": str|null):
             "policy": policy|null, "replicates_to": [ {"arn", "complete": bool} ]
   rds:      "deletion_protection": bool, "automated_backup_days": int, "automated_backup_arn": str|null,
             "snapshots": [ {"arn", "created_at", "kms_key_arn"} ]
-  dynamodb: "deletion_protection": bool, "pitr": bool, "policy": policy|null,
+  dynamodb: "deletion_protection": bool, "pitr": bool, "pitr_days": int, "policy": policy|null,
             "backups": [ {"arn", "created_at"} ]
   ebs:      "snapshots": [ {"arn", "created_at", "kms_key_arn",
                             "lock": null | {"mode": "compliance"|"governance", "expires_at": ISO|null}} ]
@@ -96,10 +97,12 @@ Combining, for a principal acting on a resource in the same account:
 3. A resource policy that allows the principal *by its own ARN or by `*`* grants access on its own, regardless of what the boundary implicitly denies.
 4. Otherwise the identity policies must allow, and the boundary, if present, must allow.
 5. A resource policy naming the account root (or bare account id) delegates to IAM: it grants nothing on its own.
-6. KMS keys and role trust policies: identity policies only count if the key policy (or trust policy) delegates to the account root for that action. So the result is max(direct grant, min(identity side, delegation)), and a conditional delegation gives MAYBE. An unreadable key policy (`null`) is assumed to delegate; a missing trust policy allows nothing.
+6. KMS keys and role trust policies: identity policies only count if the key policy (or trust policy) delegates to the account root for that action. So the result is max(direct grant, min(identity side, delegation)), and a conditional delegation gives MAYBE. A key policy given as `null` is unknown: the result is max(identity side, MAYBE). A missing trust policy allows nothing.
 7. A Deny that names the account root in a resource policy applies to every principal of that account.
 
-Across accounts: the identity side (identity, boundary, SCPs of the principal's account) **and** the resource policy must both allow. Naming the principal's account root counts as the resource side allowing it. Resources without resource policies are unreachable across accounts. SCPs of the resource's account do not apply to foreign principals. `kms:ScheduleKeyDeletion`, `kms:DeleteImportedKeyMaterial` and `kms:PutKeyPolicy` cannot be used across accounts at all.
+Across accounts: the identity side (identity, boundary, SCPs of the principal's account) **and** the resource policy must both allow. Naming the principal's account root counts as the resource side allowing it. Resources without resource policies are unreachable across accounts. SCPs of the resource's account do not apply to foreign principals. `kms:ScheduleKeyDeletion`, `kms:DeleteImportedKeyMaterial` and `kms:PutKeyPolicy` cannot be used across accounts at all, and neither can any vault action we care about.
+
+Policies that exist but could not be read are stored by the collector as a document that allows everyone everything under an unknown condition, so they evaluate to MAYBE. `null` means "there is no policy" (except for keys, above).
 
 **Editing the guard.** A principal who can rewrite a resource policy can remove its denials and grant access to anyone. If any principal X that the credential reaches has `Put*Policy` access at level L on the resource:
 - *S3 actions and DynamoDB item actions*: the credential's access is at least L, whatever else X or its SCPs deny, because X can grant an outside account that the attacker owns, and SCPs do not bind outside principals.
@@ -113,13 +116,14 @@ Every user and role in the snapshot is a starting credential, except service-lin
 - **Assume role**: `sts:AssumeRole` on B, with B's trust policy as the resource policy.
 - **Take over a user** (same account): `iam:CreateAccessKey`, `iam:CreateLoginProfile` or `iam:UpdateLoginProfile` on user B.
 - **Rewrite trust** (same account): `iam:UpdateAssumeRolePolicy` on role B.
-- **Pass role** (same account): `iam:PassRole` on B, B trusts the service, and all of the service's actions are allowed: `ec2` RunInstances; `lambda` CreateFunction + InvokeFunction; `cloudformation` CreateStack; `ecs-tasks` ecs:RegisterTaskDefinition + ecs:RunTask; `glue` CreateJob + StartJobRun; `codebuild` CreateProject + StartBuild; `sagemaker` CreateNotebookInstance; `states` CreateStateMachine + StartExecution; `ssm` StartAutomationExecution.
+- **Pass role** (same account): `iam:PassRole` on B, B trusts the service, and all of the service's actions are allowed: `ec2` RunInstances; `lambda` CreateFunction + InvokeFunction; `cloudformation` CreateStack; `ecs-tasks` ecs:RegisterTaskDefinition + ecs:RunTask; `glue` CreateJob + StartJobRun; `codebuild` CreateProject + StartBuild; `sagemaker` CreateNotebookInstance; `states` CreateStateMachine + StartExecution; `ssm` StartAutomationExecution; `scheduler` CreateSchedule; `events` PutRule + PutTargets.
 - **Hijack running code** (same account, always MAYBE, because we do not know which role the target uses): `lambda:UpdateFunctionCode` reaches roles trusting `lambda`; `ssm:SendCommand` or `ssm:StartSession` roles trusting `ec2`; `ecs:ExecuteCommand` roles trusting `ecs-tasks`; `cloudformation:UpdateStack`, `glue:UpdateJob` and `codebuild:UpdateProject` roles trusting those services.
-- **Elevate**: a reached principal X makes a reached principal Y *elevated* (allow-everything on the identity side; Y's boundary, SCPs and explicit denies still apply) with `iam:PutUserPolicy`/`iam:AttachUserPolicy` or `iam:PutRolePolicy`/`iam:AttachRolePolicy` on Y; `iam:PutGroupPolicy`/`iam:AttachGroupPolicy` on a group of Y (MAYBE at best if `groups` is null, checked against `arn:aws:iam::ACCOUNT:group/*`); or `iam:CreatePolicyVersion` on a customer-managed policy attached to Y. `iam:SetDefaultPolicyVersion` on such a policy, and `iam:AddUserToGroup`, give MAYBE.
-- **Become account admin**: a synthetic principal per account ("a new admin in account A") with allow-everything, no boundary and no denies; only SCPs bind it. X gets there by either
-  - creating it: `iam:CreateUser` + (`iam:AttachUserPolicy` or `iam:PutUserPolicy`) + `iam:CreateAccessKey`, or `iam:CreateRole` + (`iam:AttachRolePolicy` or `iam:PutRolePolicy`), all as any-resource checks; or
-  - freeing itself: X is elevated, can delete or detach policies on itself (`iam:DetachUserPolicy`/`iam:DeleteUserPolicy` or the role equivalents), and has no boundary or can remove it (`iam:DeleteUserPermissionsBoundary`/`iam:DeleteRolePermissionsBoundary`).
-- **Lift SCPs**: if the credential reaches a principal in the management account of an organisation with `organizations:DetachPolicy` or `organizations:UpdatePolicy` at level L, its reach is recomputed with the SCPs of that organisation's member accounts ignored, capped at L, and merged in.
+- **Change permissions.** Each principal Y (same account) has three independent flags that any reached principal X can set, whether or not Y itself is reached yet; they take effect when Y is reached. Flags combine, and setting one can enable the next.
+  - *elevated* (allow-everything on the identity side): `iam:PutUserPolicy`/`iam:AttachUserPolicy` or `iam:PutRolePolicy`/`iam:AttachRolePolicy` on Y; `iam:PutGroupPolicy`/`iam:AttachGroupPolicy` on a group of Y (MAYBE at best if `groups` is null); `iam:AddUserToGroup` together with `iam:PutGroupPolicy`/`iam:AttachGroupPolicy` on any group, for a user Y; `iam:CreatePolicyVersion` on a customer-managed policy attached to Y. `iam:SetDefaultPolicyVersion` on such a policy, and `iam:AddUserToGroup` alone, give MAYBE.
+  - *denies removed* (Y's identity-side denies no longer count): `iam:DetachUserPolicy` + `iam:DeleteUserPolicy` or the role equivalents on Y (one of the two suffices when every policy with a matching Deny is of that kind; a group's Deny needs `iam:RemoveUserFromGroup` or the group equivalents), or `iam:CreatePolicyVersion` on every managed policy holding the Deny. If the kind is unclear, MAYBE.
+  - *boundary removed*: `iam:DeleteUserPermissionsBoundary`/`iam:DeleteRolePermissionsBoundary` or `iam:PutUserPermissionsBoundary`/`iam:PutRolePermissionsBoundary` on Y, or `iam:CreatePolicyVersion` on `boundary_arn` (MAYBE when `boundary_arn` is null).
+- **Become account admin**: a synthetic principal per account ("a new admin in account A") with allow-everything, no boundary and no denies; only SCPs bind it. X gets there by creating it: `iam:CreateUser` + (`iam:AttachUserPolicy` or `iam:PutUserPolicy`) + (`iam:CreateAccessKey` or `iam:CreateLoginProfile`), or `iam:CreateRole` + (`iam:AttachRolePolicy` or `iam:PutRolePolicy`), all as any-resource checks; or by being a principal with all three flags set. Its identifier must not be a possible ARN, so that no real user can collide with it.
+- **Lift SCPs**: if the credential reaches a principal in the management account of an organisation with `organizations:DetachPolicy` or `organizations:UpdatePolicy` at level L, its reach is recomputed with the SCPs of that organisation's member accounts ignored, capped at L, and merged in. If the credential reaches `organizations:LeaveOrganization` in a member account, that account's SCPs are ignored at MAYBE.
 
 Where a store's verdict depends on an SCP and the management account is not in the snapshot, add a note saying so.
 
@@ -139,8 +143,8 @@ Two speeds: **fast** (can complete within 48 hours, including one-day lifecycle 
 - *S3 versions* (only if versioning is Enabled): `s3:DeleteObjectVersion` or `s3:PutLifecycleConfiguration`. With MFA delete, lifecycle is unavailable and `s3:DeleteObjectVersion` is capped at MAYBE. **Object Lock default retention protects each version only for a period after it was written**, so older versions may already be unlocked: without `all_locked_until`, both routes stay fast but are capped at MAYBE. With `all_locked_until`, they are blocked until then (fast, slow or NO by the time remaining). In GOVERNANCE mode, `s3:DeleteObjectVersion` **and** `s3:BypassGovernanceRetention` is always a fast route at full strength.
 - *S3 replica*: the S3-versions rule applied to the destination bucket and its key. Replication skips objects that existed before the rule, so unless `complete` is true every credential has at least a fast MAYBE. A destination outside the snapshot is an *unverified* copy: reported, but never counted as surviving.
 - *RDS automated backups* (`automated_backup_days > 0`): `rds:ModifyDBInstance` (retention 0), or the live delete route, or `rds:DeleteDBInstanceAutomatedBackup`. *Snapshots*: `rds:DeleteDBSnapshot` on the snapshot. Automated snapshots (`:snapshot:rds:`) are part of the automated backups, not separate copies.
-- *DynamoDB PITR*: `dynamodb:UpdateContinuousBackups`. (Deleting the table does not help an attacker: AWS keeps a 35-day system backup.) *Backups*: `dynamodb:DeleteBackup` on the backup.
-- *EBS snapshots*: `ec2:DeleteSnapshot`; governance lock also needs `ec2:UnlockSnapshot`; once a lock (either mode) ends, `ec2:DeleteSnapshot` alone suffices, fast or slow by the time remaining. A snapshot whose ARN is also a recovery point is only counted as the recovery point.
+- *DynamoDB PITR*: `dynamodb:UpdateContinuousBackups`. (Deleting the table does not help an attacker: AWS keeps a 35-day system backup.) The window also slides: once live data is damaged, good data ages out of PITR after `pitr_days` (default 35; missing means 1) with no further permission: fast within 48 hours, slow within `min_lock_days`. *Backups*: `dynamodb:DeleteBackup` on the backup.
+- *EBS snapshots*: `ec2:DeleteSnapshot`; governance lock also needs `ec2:UnlockSnapshot` or `ec2:LockSnapshot` (which can shorten it to one day); once a lock (either mode) ends, `ec2:DeleteSnapshot` alone suffices, fast or slow by the time remaining. EBS snapshot ARNs have an empty account field (`arn:aws:ec2:REGION::snapshot/ID`). Any RDS, DynamoDB or EBS copy whose ARN is also a recovery point is only counted as the recovery point.
 - *AWS Backup recovery points* (matched by `resource_arn`, in any account): `backup:DeleteRecoveryPoint` or `backup:UpdateRecoveryPointLifecycle` on the recovery point, guarded by the vault policy. Locked with no `lock_date`, or one still in the future: also needs `backup:DeleteBackupVaultLockConfiguration` on the vault. Locked with `lock_date` in the past: nobody. In every vault, locked or not, a recovery point also *expires by itself* at `delete_at`, a route that needs no permission: fast if that is within 48 hours or already past, slow if within `min_lock_days`.
 
 **Encryption keys** (live data and every copy). Losing the key loses the data, *even if it is locked*. If the KMS key is customer-managed: `kms:ScheduleKeyDeletion` is a slow route; for `origin: EXTERNAL`, `kms:DeleteImportedKeyMaterial` is a fast one. AWS-managed keys (including any `alias/aws/...`) cannot be deleted. A key ARN missing from the snapshot gives a slow MAYBE. Disabling a key is reversible and is not counted.
@@ -158,7 +162,9 @@ For a credential and store: `fast` = min over live data and all verified copies;
 | `delayed` | else, some eventual >= MAYBE | possible, but there is a window of days to notice |
 | `survives` | none | no single credential can destroy every copy |
 
-A surviving store has a basis: `immutable` (some copy withstands a hypothetical principal allowed to do everything with no SCP: a real lock holds, and no deletable key is involved) or `permissions` (only permissions or SCPs protect it, so a policy change could undo it). A store with no verified copies is flagged `no_backup`. A surviving copy whose newest recovery date is over 35 days old adds a note.
+A surviving store has a basis, decided from locks alone and never from policies, because any policy can be changed by someone. It is `immutable` if some surviving copy has a compliance-type lock in force for at least `min_lock_days` more, does not expire within that time, and has no key or an AWS-managed key. Otherwise it is `permissions`: only permissions, resource policies or SCPs protect it.
+
+A copy whose creation date is known and more than 35 days before `collected_at` is *stale*: every credential has at least a fast MAYBE on it, explained as "too old to stand in for today's data". So a store whose only good copy is stale is at best `conditional`. A store with no verified copies is flagged `no_backup`.
 
 ## Fixes
 
@@ -173,4 +179,5 @@ Planning must stay fast: a fix only affects the stores it touches, so re-analyse
 - Object Lock default retention covers each object only for a period after it was written. The collector cannot see per-object retention, so such buckets are at best `conditional` unless the operator supplies `all_locked_until`.
 - Pass-role and code-hijack routes cover the services listed above, not every AWS service.
 - We assume that setting RDS backup retention to 0 deletes existing automated backups.
-- A snapshot describes one moment.
+- A snapshot describes one moment, and only the regions listed in it.
+- The tool cannot show that a backup restores. Test restores regularly.

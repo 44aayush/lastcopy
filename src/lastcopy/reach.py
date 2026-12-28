@@ -11,6 +11,7 @@ from lastcopy.iam import (
     Evaluator,
     Resource,
     as_list,
+    policy_has_nontrivial_deny,
     statements_of,
     wildcard_match,
 )
@@ -19,13 +20,15 @@ from lastcopy.model import Policy, Principal, Snapshot
 
 @dataclass(frozen=True)
 class Foothold:
-    """A principal (optionally elevated) reachable from a starting credential."""
+    """A principal (optionally with modified permissions) reachable from a starting credential."""
 
     principal: Principal
     elevated: bool
     access: Access
     steps: tuple[str, ...]
     ignore_scps: bool = False
+    denies_removed: bool = False
+    boundary_removed: bool = False
 
 
 _CONTROL_PLANE_SERVICES: frozenset[str] = frozenset(
@@ -103,6 +106,19 @@ _PASS_ROLE_SERVICES: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = 
         "SSM",
         (("ssm:StartAutomationExecution", "arn:aws:ssm:*:{acct}:*"),),
     ),
+    (
+        "scheduler.amazonaws.com",
+        "Scheduler",
+        (("scheduler:CreateSchedule", "arn:aws:scheduler:*:{acct}:schedule/*"),),
+    ),
+    (
+        "events.amazonaws.com",
+        "EventBridge",
+        (
+            ("events:PutRule", "arn:aws:events:*:{acct}:rule/*"),
+            ("events:PutTargets", "arn:aws:events:*:{acct}:rule/*"),
+        ),
+    ),
 )
 
 _HIJACK_SERVICES: tuple[tuple[str, tuple[tuple[str, tuple[str, ...]], ...]], ...] = (
@@ -136,10 +152,14 @@ _HIJACK_SERVICES: tuple[tuple[str, tuple[tuple[str, tuple[str, ...]], ...]], ...
 )
 
 
+class _SyntheticAdmin(Principal):
+    """Sentinel Principal subclass so no real user ARN/name can ever collide with it."""
+
+
 def synthetic_admin(account_id: str) -> Principal:
     """Return the synthetic account-admin principal for account_id."""
-    return Principal(
-        arn=f"arn:aws:iam::{account_id}:user/lastcopy-synthetic-admin",
+    return _SyntheticAdmin(
+        arn=f"lastcopy-synthetic-admin:{account_id}",
         type="user",
         name=f"new admin in {account_id}",
         account_id=account_id,
@@ -158,8 +178,13 @@ def synthetic_admin(account_id: str) -> Principal:
     )
 
 
-def _is_synthetic_admin(arn: str) -> bool:
-    return arn.endswith(":user/lastcopy-synthetic-admin")
+def is_synthetic_admin(principal: Principal) -> bool:
+    """Return True if principal is a synthetic admin created by synthetic_admin()."""
+    return isinstance(principal, _SyntheticAdmin)
+
+
+def _is_synthetic_admin(principal: Principal) -> bool:
+    return isinstance(principal, _SyntheticAdmin)
 
 
 def _is_service_linked(arn: str) -> bool:
@@ -327,6 +352,9 @@ class _ReachGraph:
         self._direct_roles: dict[str, list[Principal]] = {}
         self._account_root_roles: dict[str, list[Principal]] = {}
         self._service_trusts: dict[str, dict[str, Access]] = {}
+        self._deny_pols_by_arn: dict[str, tuple[Policy, ...]] = {}
+        self._deny_principals_by_acct: dict[str, list[Principal]] = {}
+        self._bnd_principals_by_acct: dict[str, list[Principal]] = {}
 
         for acct in snapshot.accounts:
             syn = synthetic_admin(acct.account_id)
@@ -339,6 +367,14 @@ class _ReachGraph:
                 self.by_arn[p.arn] = p
                 if not _is_control_plane_only_role(p):
                     self.start_principals.append(p)
+                deny_pols = tuple(
+                    pol for pol in p.policies if policy_has_nontrivial_deny(pol.document)
+                )
+                self._deny_pols_by_arn[p.arn] = deny_pols
+                if deny_pols:
+                    self._deny_principals_by_acct.setdefault(acct.account_id, []).append(p)
+                if p.boundary is not None:
+                    self._bnd_principals_by_acct.setdefault(acct.account_id, []).append(p)
                 if p.type == "user":
                     self.users_by_acct.setdefault(acct.account_id, []).append(p)
                 else:
@@ -371,12 +407,22 @@ class _ReachGraph:
                 if short_arn != p.arn and short_arn in self._direct_roles:
                     self._direct_roles.setdefault(p.arn, []).extend(self._direct_roles[short_arn])
 
-        self._adj_cache: dict[tuple[str, bool, bool], list[tuple[str, bool, Access, str]]] = {}
-        self._elev_cache: dict[tuple[str, bool, bool], list[tuple[str, Access, str]]] = {}
+        self._adj_cache: dict[
+            tuple[str, bool, bool, bool, bool], list[tuple[str, bool, bool, bool, Access, str]]
+        ] = {}
+        self._elev_cache: dict[
+            tuple[str, bool, bool, bool, bool], list[tuple[str, Access, str]]
+        ] = {}
+        self._deny_rem_cache: dict[
+            tuple[str, bool, bool, bool, bool], list[tuple[str, Access, str]]
+        ] = {}
+        self._bnd_rem_cache: dict[
+            tuple[str, bool, bool, bool, bool], list[tuple[str, Access, str]]
+        ] = {}
         self._id_action_cache: dict[tuple[str, str], bool] = {}
 
     def _label(self, p: Principal) -> str:
-        if _is_synthetic_admin(p.arn):
+        if _is_synthetic_admin(p):
             return p.name
         if self.multi_account:
             return f"{p.name} ({p.account_id})"
@@ -393,23 +439,37 @@ class _ReachGraph:
         return res
 
     def _become_admin_edge(
-        self, x: Principal, elev_x: bool, ignore_scps: bool
+        self,
+        x: Principal,
+        elev_x: bool,
+        denies_x: bool,
+        bnd_x: bool,
+        ignore_scps: bool,
     ) -> tuple[Access, str]:
-        if _is_synthetic_admin(x.arn):
+        if _is_synthetic_admin(x):
             return Access.NO, ""
         acct = x.account_id
         x_lbl = self._label(x)
+
+        # Principal with all three permission-changing flags effectively set becomes account admin.
+        has_denies = bool(self._deny_pols_by_arn.get(x.arn))
+        if elev_x and (denies_x or not has_denies) and (bnd_x or x.boundary is None):
+            return Access.YES, f"{x_lbl} becomes new admin in {acct}"
+
         best_acc = Access.NO
         best_step = ""
 
-        # Path 1: create user + attach/put user policy + create access key
+        # Path 1: create user + attach/put user policy + create access key or login profile
+        has_cred = self._could_id(x, "iam:CreateAccessKey", elev_x) or self._could_id(
+            x, "iam:CreateLoginProfile", elev_x
+        )
         if (
             self._could_id(x, "iam:CreateUser", elev_x)
             and (
                 self._could_id(x, "iam:AttachUserPolicy", elev_x)
                 or self._could_id(x, "iam:PutUserPolicy", elev_x)
             )
-            and self._could_id(x, "iam:CreateAccessKey", elev_x)
+            and has_cred
         ):
             user_res = Resource(
                 arn=f"arn:aws:iam::{acct}:user/*",
@@ -419,7 +479,13 @@ class _ReachGraph:
                 any_resource=True,
             )
             c_acc = self.evaluator.access(
-                x, "iam:CreateUser", user_res, elevated=elev_x, ignore_scps=ignore_scps
+                x,
+                "iam:CreateUser",
+                user_res,
+                elevated=elev_x,
+                ignore_scps=ignore_scps,
+                denies_removed=denies_x,
+                boundary_removed=bnd_x,
             )
             if c_acc > Access.NO:
                 p_acc = max(
@@ -429,6 +495,8 @@ class _ReachGraph:
                         user_res,
                         elevated=elev_x,
                         ignore_scps=ignore_scps,
+                        denies_removed=denies_x,
+                        boundary_removed=bnd_x,
                     ),
                     self.evaluator.access(
                         x,
@@ -436,16 +504,35 @@ class _ReachGraph:
                         user_res,
                         elevated=elev_x,
                         ignore_scps=ignore_scps,
+                        denies_removed=denies_x,
+                        boundary_removed=bnd_x,
                     ),
                 )
                 if p_acc > Access.NO:
-                    k_acc = self.evaluator.access(
-                        x,
-                        "iam:CreateAccessKey",
-                        user_res,
-                        elevated=elev_x,
-                        ignore_scps=ignore_scps,
-                    )
+                    k_acc = Access.NO
+                    if self._could_id(x, "iam:CreateAccessKey", elev_x):
+                        k_acc = self.evaluator.access(
+                            x,
+                            "iam:CreateAccessKey",
+                            user_res,
+                            elevated=elev_x,
+                            ignore_scps=ignore_scps,
+                            denies_removed=denies_x,
+                            boundary_removed=bnd_x,
+                        )
+                    if k_acc < Access.YES and self._could_id(x, "iam:CreateLoginProfile", elev_x):
+                        k_acc = max(
+                            k_acc,
+                            self.evaluator.access(
+                                x,
+                                "iam:CreateLoginProfile",
+                                user_res,
+                                elevated=elev_x,
+                                ignore_scps=ignore_scps,
+                                denies_removed=denies_x,
+                                boundary_removed=bnd_x,
+                            ),
+                        )
                     u_acc = min(c_acc, p_acc, k_acc)
                     if u_acc > best_acc:
                         best_acc = u_acc
@@ -467,7 +554,13 @@ class _ReachGraph:
                 any_resource=True,
             )
             c_acc = self.evaluator.access(
-                x, "iam:CreateRole", role_res, elevated=elev_x, ignore_scps=ignore_scps
+                x,
+                "iam:CreateRole",
+                role_res,
+                elevated=elev_x,
+                ignore_scps=ignore_scps,
+                denies_removed=denies_x,
+                boundary_removed=bnd_x,
             )
             if c_acc > Access.NO:
                 p_acc = max(
@@ -477,6 +570,8 @@ class _ReachGraph:
                         role_res,
                         elevated=elev_x,
                         ignore_scps=ignore_scps,
+                        denies_removed=denies_x,
+                        boundary_removed=bnd_x,
                     ),
                     self.evaluator.access(
                         x,
@@ -484,6 +579,8 @@ class _ReachGraph:
                         role_res,
                         elevated=elev_x,
                         ignore_scps=ignore_scps,
+                        denies_removed=denies_x,
+                        boundary_removed=bnd_x,
                     ),
                 )
                 r_acc = min(c_acc, p_acc)
@@ -491,56 +588,32 @@ class _ReachGraph:
                     best_acc = r_acc
                     best_step = f"{x_lbl} creates new admin in {acct} via iam:CreateRole"
 
-        # Path 3: elevated principal freeing itself from own policies and boundary
-        if best_acc < Access.YES and elev_x:
-            x_res = Resource(
-                arn=x.arn,
-                account_id=acct,
-                policy=None,
-                kind="role" if x.type == "role" else "other",
-            )
-            pol_acts = (
-                ("iam:DetachUserPolicy", "iam:DeleteUserPolicy")
-                if x.type == "user"
-                else ("iam:DetachRolePolicy", "iam:DeleteRolePolicy")
-            )
-            pol_acc = max(
-                self.evaluator.access(
-                    x, act, x_res, elevated=True, ignore_scps=ignore_scps
-                )
-                for act in pol_acts
-            )
-            if pol_acc > Access.NO:
-                if x.boundary is None:
-                    bnd_acc = Access.YES
-                else:
-                    bnd_act = (
-                        "iam:DeleteUserPermissionsBoundary"
-                        if x.type == "user"
-                        else "iam:DeleteRolePermissionsBoundary"
-                    )
-                    bnd_acc = self.evaluator.access(
-                        x, bnd_act, x_res, elevated=True, ignore_scps=ignore_scps
-                    )
-                free_acc = min(pol_acc, bnd_acc)
-                if free_acc > best_acc:
-                    best_acc = free_acc
-                    best_step = f"{x_lbl} removes own restrictions to become new admin in {acct}"
-
         return best_acc, best_step
 
     def _build_node_edges(
-        self, x: Principal, elev_x: bool, ignore_scps: bool
-    ) -> tuple[list[tuple[str, bool, Access, str]], list[tuple[str, Access, str]]]:
-        edges: list[tuple[str, bool, Access, str]] = []
+        self,
+        x: Principal,
+        elev_x: bool,
+        denies_x: bool,
+        bnd_x: bool,
+        ignore_scps: bool,
+    ) -> tuple[
+        list[tuple[str, bool, bool, bool, Access, str]],
+        list[tuple[str, Access, str]],
+        list[tuple[str, Access, str]],
+        list[tuple[str, Access, str]],
+    ]:
+        edges: list[tuple[str, bool, bool, bool, Access, str]] = []
         elev_targets: list[tuple[str, Access, str]] = []
+        deny_rem_targets: list[tuple[str, Access, str]] = []
+        bnd_rem_targets: list[tuple[str, Access, str]] = []
         x_lbl = self._label(x)
-        is_syn = _is_synthetic_admin(x.arn)
+        is_syn = _is_synthetic_admin(x)
 
         # 0. Become account admin (condensed: if YES, synthetic admin handles same-account & root edges)
-        syn_acc, syn_step = self._become_admin_edge(x, elev_x, ignore_scps)
+        syn_acc, syn_step = self._become_admin_edge(x, elev_x, denies_x, bnd_x, ignore_scps)
         if syn_acc > Access.NO:
-            edges.append((self.syn_by_acct[x.account_id].arn, False, syn_acc, syn_step))
+            edges.append((self.syn_by_acct[x.account_id].arn, False, False, False, syn_acc, syn_step))
 
         # 1. AssumeRole (same-account and cross-account)
         candidate_roles: dict[str, Principal] = {}
@@ -554,7 +627,7 @@ class _ReachGraph:
                     candidate_roles[r.arn] = r
 
         for role in candidate_roles.values():
-            if role.arn == x.arn and not elev_x:
+            if role.arn == x.arn and not (elev_x or denies_x or bnd_x):
                 continue
             acc = self.evaluator.access(
                 x,
@@ -562,14 +635,18 @@ class _ReachGraph:
                 Resource(arn=role.arn, account_id=role.account_id, policy=role.trust, kind="role"),
                 elevated=elev_x,
                 ignore_scps=ignore_scps,
+                denies_removed=denies_x,
+                boundary_removed=bnd_x,
             )
             if acc > Access.NO:
-                edges.append((role.arn, False, acc, f"{x_lbl} assumes {self._label(role)}"))
+                edges.append(
+                    (role.arn, False, False, False, acc, f"{x_lbl} assumes {self._label(role)}")
+                )
 
         # If x becomes account admin at YES, synthetic_admin(x.account_id) covers all
-        # same-account takeover, trust rewrite, pass-role, hijack, and elevation edges.
+        # same-account takeover, trust rewrite, pass-role, hijack, and permission-change edges.
         if not is_syn and syn_acc == Access.YES:
-            return edges, elev_targets
+            return edges, elev_targets, deny_rem_targets, bnd_rem_targets
 
         acct_users = self.users_by_acct.get(x.account_id, ())
         acct_roles = self.roles_by_acct.get(x.account_id, ())
@@ -582,7 +659,7 @@ class _ReachGraph:
         ]
         if takeover_actions:
             for user in acct_users:
-                if user.arn == x.arn and not elev_x:
+                if user.arn == x.arn and not (elev_x or denies_x or bnd_x):
                     continue
                 best_acc = Access.NO
                 best_act = ""
@@ -593,6 +670,8 @@ class _ReachGraph:
                         Resource(arn=user.arn, account_id=user.account_id, policy=None, kind="other"),
                         elevated=elev_x,
                         ignore_scps=ignore_scps,
+                        denies_removed=denies_x,
+                        boundary_removed=bnd_x,
                     )
                     if acc > best_acc:
                         best_acc = acc
@@ -604,6 +683,8 @@ class _ReachGraph:
                         (
                             user.arn,
                             False,
+                            False,
+                            False,
                             best_acc,
                             f"{x_lbl} takes over {self._label(user)} via {best_act}",
                         )
@@ -612,7 +693,7 @@ class _ReachGraph:
         # 3. Rewrite trust (same account)
         if self._could_id(x, "iam:UpdateAssumeRolePolicy", elev_x):
             for role in acct_roles:
-                if role.arn == x.arn and not elev_x:
+                if role.arn == x.arn and not (elev_x or denies_x or bnd_x):
                     continue
                 acc = self.evaluator.access(
                     x,
@@ -620,11 +701,15 @@ class _ReachGraph:
                     Resource(arn=role.arn, account_id=role.account_id, policy=None, kind="role"),
                     elevated=elev_x,
                     ignore_scps=ignore_scps,
+                    denies_removed=denies_x,
+                    boundary_removed=bnd_x,
                 )
                 if acc > Access.NO:
                     edges.append(
                         (
                             role.arn,
+                            False,
+                            False,
                             False,
                             acc,
                             f"{x_lbl} rewrites trust of {self._label(role)} via iam:UpdateAssumeRolePolicy",
@@ -651,6 +736,8 @@ class _ReachGraph:
                         ),
                         elevated=elev_x,
                         ignore_scps=ignore_scps,
+                        denies_removed=denies_x,
+                        boundary_removed=bnd_x,
                     )
                     svc_acc = min(svc_acc, a)
                     if svc_acc == Access.NO:
@@ -660,7 +747,7 @@ class _ReachGraph:
 
             if svc_pass_access:
                 for role in acct_roles:
-                    if role.arn == x.arn and not elev_x:
+                    if role.arn == x.arn and not (elev_x or denies_x or bnd_x):
                         continue
                     trusts = self._service_trusts.get(role.arn)
                     if not trusts:
@@ -683,12 +770,16 @@ class _ReachGraph:
                         Resource(arn=role.arn, account_id=role.account_id, policy=None, kind="role"),
                         elevated=elev_x,
                         ignore_scps=ignore_scps,
+                        denies_removed=denies_x,
+                        boundary_removed=bnd_x,
                     )
                     total = min(pass_acc, best_svc_acc)
                     if total > Access.NO:
                         edges.append(
                             (
                                 role.arn,
+                                False,
+                                False,
                                 False,
                                 total,
                                 f"{x_lbl} passes {self._label(role)} to {best_svc_label}",
@@ -716,6 +807,8 @@ class _ReachGraph:
                         ),
                         elevated=elev_x,
                         ignore_scps=ignore_scps,
+                        denies_removed=denies_x,
+                        boundary_removed=bnd_x,
                     )
                     if a > best_h_acc:
                         best_h_acc = a
@@ -725,7 +818,7 @@ class _ReachGraph:
 
         if svc_hijack_access:
             for role in acct_roles:
-                if role.arn == x.arn and not elev_x:
+                if role.arn == x.arn and not (elev_x or denies_x or bnd_x):
                     continue
                 trusts = self._service_trusts.get(role.arn)
                 if not trusts:
@@ -745,12 +838,14 @@ class _ReachGraph:
                         (
                             role.arn,
                             False,
+                            False,
+                            False,
                             best_acc,
                             f"{x_lbl} hijacks {self._label(role)} via {best_act}",
                         )
                     )
 
-        # 6. Elevate (same account)
+        # 6. Flag 1: elevated (same account)
         user_elev_acts = [
             act
             for act in ("iam:PutUserPolicy", "iam:AttachUserPolicy")
@@ -770,6 +865,20 @@ class _ReachGraph:
         can_create_ver = self._could_id(x, "iam:CreatePolicyVersion", elev_x)
         can_set_def_ver = self._could_id(x, "iam:SetDefaultPolicyVersion", elev_x)
 
+        grp_star_res = Resource(
+            arn=f"arn:aws:iam::{x.account_id}:group/*",
+            account_id=x.account_id,
+            policy=None,
+            kind="other",
+        )
+        grp_any_res = Resource(
+            arn=f"arn:aws:iam::{x.account_id}:group/*",
+            account_id=x.account_id,
+            policy=None,
+            kind="other",
+            any_resource=True,
+        )
+
         if (
             user_elev_acts
             or role_elev_acts
@@ -778,19 +887,6 @@ class _ReachGraph:
             or can_create_ver
             or can_set_def_ver
         ):
-            grp_star_res = Resource(
-                arn=f"arn:aws:iam::{x.account_id}:group/*",
-                account_id=x.account_id,
-                policy=None,
-                kind="other",
-            )
-            grp_any_res = Resource(
-                arn=f"arn:aws:iam::{x.account_id}:group/*",
-                account_id=x.account_id,
-                policy=None,
-                kind="other",
-                any_resource=True,
-            )
             null_grp_acc = Access.NO
             null_grp_act = ""
             if grp_elev_acts:
@@ -798,29 +894,56 @@ class _ReachGraph:
                     a = min(
                         Access.MAYBE,
                         self.evaluator.access(
-                            x, act, grp_star_res, elevated=elev_x, ignore_scps=ignore_scps
+                            x,
+                            act,
+                            grp_star_res,
+                            elevated=elev_x,
+                            ignore_scps=ignore_scps,
+                            denies_removed=denies_x,
+                            boundary_removed=bnd_x,
                         ),
                     )
                     if a > null_grp_acc:
                         null_grp_acc = a
                         null_grp_act = act
 
-            add_grp_acc = (
-                min(
-                    Access.MAYBE,
-                    self.evaluator.access(
-                        x,
-                        "iam:AddUserToGroup",
-                        grp_any_res,
-                        elevated=elev_x,
-                        ignore_scps=ignore_scps,
-                    ),
+            add_full_acc = (
+                self.evaluator.access(
+                    x,
+                    "iam:AddUserToGroup",
+                    grp_any_res,
+                    elevated=elev_x,
+                    ignore_scps=ignore_scps,
+                    denies_removed=denies_x,
+                    boundary_removed=bnd_x,
                 )
                 if can_add_grp
                 else Access.NO
             )
+            add_put_grp_acc = Access.NO
+            add_put_grp_act = ""
+            if add_full_acc > Access.NO and grp_elev_acts:
+                for act in grp_elev_acts:
+                    a = self.evaluator.access(
+                        x,
+                        act,
+                        grp_any_res,
+                        elevated=elev_x,
+                        ignore_scps=ignore_scps,
+                        denies_removed=denies_x,
+                        boundary_removed=bnd_x,
+                    )
+                    cand = min(add_full_acc, a)
+                    if cand > add_put_grp_acc:
+                        add_put_grp_acc = cand
+                        add_put_grp_act = f"iam:AddUserToGroup + {act}"
+                        if add_put_grp_acc == Access.YES:
+                            break
+            add_grp_acc = min(Access.MAYBE, add_full_acc)
 
             for y in (*acct_users, *acct_roles):
+                if y.arn == x.arn and elev_x:
+                    continue
                 best_acc = Access.NO
                 best_act = ""
                 acts = user_elev_acts if y.type == "user" else role_elev_acts
@@ -832,6 +955,8 @@ class _ReachGraph:
                         Resource(arn=y.arn, account_id=y.account_id, policy=None, kind=kind),
                         elevated=elev_x,
                         ignore_scps=ignore_scps,
+                        denies_removed=denies_x,
+                        boundary_removed=bnd_x,
                     )
                     if acc > best_acc:
                         best_acc = acc
@@ -851,7 +976,13 @@ class _ReachGraph:
                             )
                             for act in grp_elev_acts:
                                 acc = self.evaluator.access(
-                                    x, act, g_res, elevated=elev_x, ignore_scps=ignore_scps
+                                    x,
+                                    act,
+                                    g_res,
+                                    elevated=elev_x,
+                                    ignore_scps=ignore_scps,
+                                    denies_removed=denies_x,
+                                    boundary_removed=bnd_x,
                                 )
                                 if acc > best_acc:
                                     best_acc = acc
@@ -860,6 +991,10 @@ class _ReachGraph:
                                         break
                             if best_acc == Access.YES:
                                 break
+
+                if best_acc < Access.YES and y.type == "user" and add_put_grp_acc > best_acc:
+                    best_acc = add_put_grp_acc
+                    best_act = add_put_grp_act
 
                 if best_acc < Access.YES and can_create_ver:
                     for pol in y.policies:
@@ -876,6 +1011,8 @@ class _ReachGraph:
                             ),
                             elevated=elev_x,
                             ignore_scps=ignore_scps,
+                            denies_removed=denies_x,
+                            boundary_removed=bnd_x,
                         )
                         if acc > best_acc:
                             best_acc = acc
@@ -900,6 +1037,8 @@ class _ReachGraph:
                                 ),
                                 elevated=elev_x,
                                 ignore_scps=ignore_scps,
+                                denies_removed=denies_x,
+                                boundary_removed=bnd_x,
                             ),
                         )
                         if acc > best_acc:
@@ -912,46 +1051,433 @@ class _ReachGraph:
 
                 if best_acc > Access.NO:
                     if y.arn == x.arn:
-                        if not elev_x:
-                            step = f"{x_lbl} elevates self via {best_act}"
-                            edges.append((y.arn, True, best_acc, step))
+                        step = f"{x_lbl} elevates self via {best_act}"
                     else:
                         step = f"{x_lbl} elevates {self._label(y)} via {best_act}"
-                        elev_targets.append((y.arn, best_acc, step))
+                    elev_targets.append((y.arn, best_acc, step))
 
-        return edges, elev_targets
+        # 7. Flag 2: denies_removed (same account)
+        deny_ps = self._deny_principals_by_acct.get(x.account_id, ())
+        if deny_ps:
+            can_det_u = self._could_id(x, "iam:DetachUserPolicy", elev_x)
+            can_del_u = self._could_id(x, "iam:DeleteUserPolicy", elev_x)
+            can_det_r = self._could_id(x, "iam:DetachRolePolicy", elev_x)
+            can_del_r = self._could_id(x, "iam:DeleteRolePolicy", elev_x)
+            can_rem_g = self._could_id(x, "iam:RemoveUserFromGroup", elev_x)
+            can_del_gp = self._could_id(x, "iam:DeleteGroupPolicy", elev_x)
+            can_det_gp = self._could_id(x, "iam:DetachGroupPolicy", elev_x)
+            if (
+                can_det_u
+                or can_del_u
+                or can_det_r
+                or can_del_r
+                or can_rem_g
+                or can_del_gp
+                or can_det_gp
+                or can_create_ver
+            ):
+                any_grp_rem = Access.NO
+                for act in ("iam:RemoveUserFromGroup", "iam:DeleteGroupPolicy", "iam:DetachGroupPolicy"):
+                    if self._could_id(x, act, elev_x):
+                        a = min(
+                            Access.MAYBE,
+                            self.evaluator.access(
+                                x,
+                                act,
+                                grp_any_res,
+                                elevated=elev_x,
+                                ignore_scps=ignore_scps,
+                                denies_removed=denies_x,
+                                boundary_removed=bnd_x,
+                            ),
+                        )
+                        if a > any_grp_rem:
+                            any_grp_rem = a
+
+                for y in deny_ps:
+                    if y.arn == x.arn and denies_x:
+                        continue
+                    deny_pols = self._deny_pols_by_arn[y.arn]
+                    y_res = Resource(
+                        arn=y.arn,
+                        account_id=y.account_id,
+                        policy=None,
+                        kind="role" if y.type == "role" else "other",
+                    )
+                    total_acc = Access.YES
+                    acts_used: list[str] = []
+
+                    det_u_cached: Access | None = None
+                    del_u_cached: Access | None = None
+                    det_r_cached: Access | None = None
+                    del_r_cached: Access | None = None
+                    all_grps_rem_cached: Access | None = None
+
+                    def _det_u() -> Access:
+                        nonlocal det_u_cached
+                        if det_u_cached is None:
+                            det_u_cached = (
+                                self.evaluator.access(
+                                    x,
+                                    "iam:DetachUserPolicy",
+                                    y_res,
+                                    elevated=elev_x,
+                                    ignore_scps=ignore_scps,
+                                    denies_removed=denies_x,
+                                    boundary_removed=bnd_x,
+                                )
+                                if can_det_u
+                                else Access.NO
+                            )
+                        return det_u_cached
+
+                    def _del_u() -> Access:
+                        nonlocal del_u_cached
+                        if del_u_cached is None:
+                            del_u_cached = (
+                                self.evaluator.access(
+                                    x,
+                                    "iam:DeleteUserPolicy",
+                                    y_res,
+                                    elevated=elev_x,
+                                    ignore_scps=ignore_scps,
+                                    denies_removed=denies_x,
+                                    boundary_removed=bnd_x,
+                                )
+                                if can_del_u
+                                else Access.NO
+                            )
+                        return del_u_cached
+
+                    def _det_r() -> Access:
+                        nonlocal det_r_cached
+                        if det_r_cached is None:
+                            det_r_cached = (
+                                self.evaluator.access(
+                                    x,
+                                    "iam:DetachRolePolicy",
+                                    y_res,
+                                    elevated=elev_x,
+                                    ignore_scps=ignore_scps,
+                                    denies_removed=denies_x,
+                                    boundary_removed=bnd_x,
+                                )
+                                if can_det_r
+                                else Access.NO
+                            )
+                        return det_r_cached
+
+                    def _del_r() -> Access:
+                        nonlocal del_r_cached
+                        if del_r_cached is None:
+                            del_r_cached = (
+                                self.evaluator.access(
+                                    x,
+                                    "iam:DeleteRolePolicy",
+                                    y_res,
+                                    elevated=elev_x,
+                                    ignore_scps=ignore_scps,
+                                    denies_removed=denies_x,
+                                    boundary_removed=bnd_x,
+                                )
+                                if can_del_r
+                                else Access.NO
+                            )
+                        return del_r_cached
+
+                    def _grp_act(g_arn: str, inline_kind: bool) -> Access:
+                        g_res = Resource(
+                            arn=g_arn, account_id=y.account_id, policy=None, kind="other"
+                        )
+                        best_ga = Access.NO
+                        gp_act = "iam:DeleteGroupPolicy" if inline_kind else "iam:DetachGroupPolicy"
+                        for act in ("iam:RemoveUserFromGroup", gp_act):
+                            if self._could_id(x, act, elev_x):
+                                ga = self.evaluator.access(
+                                    x,
+                                    act,
+                                    g_res,
+                                    elevated=elev_x,
+                                    ignore_scps=ignore_scps,
+                                    denies_removed=denies_x,
+                                    boundary_removed=bnd_x,
+                                )
+                                if ga > best_ga:
+                                    best_ga = ga
+                                    if best_ga == Access.YES:
+                                        break
+                        return best_ga
+
+                    def _all_grps_rem() -> Access:
+                        nonlocal all_grps_rem_cached
+                        if all_grps_rem_cached is None:
+                            if not y.groups:
+                                all_grps_rem_cached = Access.NO
+                            else:
+                                acc_all = Access.YES
+                                for g_arn in y.groups:
+                                    acc_all = min(acc_all, _grp_act(g_arn, False))
+                                    if acc_all == Access.NO:
+                                        break
+                                all_grps_rem_cached = acc_all
+                        return all_grps_rem_cached
+
+                    for pol in deny_pols:
+                        pol_acc = Access.NO
+                        pol_act = ""
+                        cpv_acc = Access.NO
+                        if (
+                            can_create_ver
+                            and pol.arn is not None
+                            and not pol.arn.startswith("arn:aws:iam::aws:policy/")
+                        ):
+                            cpv_acc = self.evaluator.access(
+                                x,
+                                "iam:CreatePolicyVersion",
+                                Resource(
+                                    arn=pol.arn,
+                                    account_id=y.account_id,
+                                    policy=None,
+                                    kind="other",
+                                ),
+                                elevated=elev_x,
+                                ignore_scps=ignore_scps,
+                                denies_removed=denies_x,
+                                boundary_removed=bnd_x,
+                            )
+
+                        if y.type == "role":
+                            if pol.arn is None:
+                                del_acc = _del_r()
+                                if del_acc > pol_acc:
+                                    pol_acc = del_acc
+                                    pol_act = "iam:DeleteRolePolicy"
+                            else:
+                                det_acc = _det_r()
+                                if det_acc >= cpv_acc:
+                                    pol_acc = det_acc
+                                    pol_act = "iam:DetachRolePolicy"
+                                else:
+                                    pol_acc = cpv_acc
+                                    pol_act = "iam:CreatePolicyVersion"
+                        else:
+                            # user
+                            if pol.arn is None and "/" in pol.name:
+                                gname = pol.name.split("/", 1)[0]
+                                matched_g = next(
+                                    (g for g in (y.groups or ()) if g.rsplit("/", 1)[-1] == gname),
+                                    None,
+                                )
+                                if y.groups is not None and matched_g is not None:
+                                    ga = _grp_act(matched_g, True)
+                                    if ga > pol_acc:
+                                        pol_acc = ga
+                                        pol_act = "iam:RemoveUserFromGroup"
+                                else:
+                                    if any_grp_rem > pol_acc:
+                                        pol_acc = any_grp_rem
+                                        pol_act = "iam:RemoveUserFromGroup"
+                            elif pol.arn is None:
+                                del_acc = _del_u()
+                                if del_acc > pol_acc:
+                                    pol_acc = del_acc
+                                    pol_act = "iam:DeleteUserPolicy"
+                            else:
+                                if cpv_acc > pol_acc:
+                                    pol_acc = cpv_acc
+                                    pol_act = "iam:CreatePolicyVersion"
+                                if y.groups == []:
+                                    du = _det_u()
+                                    if du > pol_acc:
+                                        pol_acc = du
+                                        pol_act = "iam:DetachUserPolicy"
+                                elif y.groups:
+                                    du = _det_u()
+                                    agr = _all_grps_rem()
+                                    both = min(du, agr)
+                                    if both > pol_acc:
+                                        pol_acc = both
+                                        pol_act = "iam:DetachUserPolicy + iam:RemoveUserFromGroup"
+                                    unclear = min(Access.MAYBE, max(du, agr))
+                                    if unclear > pol_acc:
+                                        pol_acc = unclear
+                                        pol_act = (
+                                            "iam:DetachUserPolicy"
+                                            if du >= agr
+                                            else "iam:RemoveUserFromGroup"
+                                        )
+                                else:
+                                    # groups is None: could be user-attached or from uncollected group
+                                    unclear = min(Access.MAYBE, max(_det_u(), any_grp_rem))
+                                    if unclear > pol_acc:
+                                        pol_acc = unclear
+                                        pol_act = "iam:DetachUserPolicy"
+
+                        total_acc = min(total_acc, pol_acc)
+                        if pol_act and pol_act not in acts_used:
+                            acts_used.append(pol_act)
+                        if total_acc == Access.NO:
+                            break
+
+                    if total_acc > Access.NO:
+                        act_str = " + ".join(acts_used)
+                        step = (
+                            f"{x_lbl} removes own denies via {act_str}"
+                            if y.arn == x.arn
+                            else f"{x_lbl} removes denies on {self._label(y)} via {act_str}"
+                        )
+                        deny_rem_targets.append((y.arn, total_acc, step))
+
+        # 8. Flag 3: boundary_removed (same account)
+        bnd_ps = self._bnd_principals_by_acct.get(x.account_id, ())
+        if bnd_ps:
+            bnd_u_acts = [
+                act
+                for act in ("iam:DeleteUserPermissionsBoundary", "iam:PutUserPermissionsBoundary")
+                if self._could_id(x, act, elev_x)
+            ]
+            bnd_r_acts = [
+                act
+                for act in ("iam:DeleteRolePermissionsBoundary", "iam:PutRolePermissionsBoundary")
+                if self._could_id(x, act, elev_x)
+            ]
+            if bnd_u_acts or bnd_r_acts or can_create_ver:
+                any_pol_cpv = (
+                    min(
+                        Access.MAYBE,
+                        self.evaluator.access(
+                            x,
+                            "iam:CreatePolicyVersion",
+                            Resource(
+                                arn=f"arn:aws:iam::{x.account_id}:policy/*",
+                                account_id=x.account_id,
+                                policy=None,
+                                kind="other",
+                                any_resource=True,
+                            ),
+                            elevated=elev_x,
+                            ignore_scps=ignore_scps,
+                            denies_removed=denies_x,
+                            boundary_removed=bnd_x,
+                        ),
+                    )
+                    if can_create_ver
+                    else Access.NO
+                )
+
+                for y in bnd_ps:
+                    if y.arn == x.arn and bnd_x:
+                        continue
+                    best_acc = Access.NO
+                    best_act = ""
+                    acts = bnd_u_acts if y.type == "user" else bnd_r_acts
+                    kind = "other" if y.type == "user" else "role"
+                    for act in acts:
+                        acc = self.evaluator.access(
+                            x,
+                            act,
+                            Resource(arn=y.arn, account_id=y.account_id, policy=None, kind=kind),
+                            elevated=elev_x,
+                            ignore_scps=ignore_scps,
+                            denies_removed=denies_x,
+                            boundary_removed=bnd_x,
+                        )
+                        if acc > best_acc:
+                            best_acc = acc
+                            best_act = act
+                            if best_acc == Access.YES:
+                                break
+                    if best_acc < Access.YES and can_create_ver:
+                        if y.boundary_arn is not None:
+                            if not y.boundary_arn.startswith("arn:aws:iam::aws:policy/"):
+                                acc = self.evaluator.access(
+                                    x,
+                                    "iam:CreatePolicyVersion",
+                                    Resource(
+                                        arn=y.boundary_arn,
+                                        account_id=y.account_id,
+                                        policy=None,
+                                        kind="other",
+                                    ),
+                                    elevated=elev_x,
+                                    ignore_scps=ignore_scps,
+                                    denies_removed=denies_x,
+                                    boundary_removed=bnd_x,
+                                )
+                                if acc > best_acc:
+                                    best_acc = acc
+                                    best_act = "iam:CreatePolicyVersion"
+                        elif any_pol_cpv > best_acc:
+                            best_acc = any_pol_cpv
+                            best_act = "iam:CreatePolicyVersion"
+                    if best_acc > Access.NO:
+                        step = (
+                            f"{x_lbl} removes own permissions boundary via {best_act}"
+                            if y.arn == x.arn
+                            else f"{x_lbl} removes permissions boundary on {self._label(y)} via {best_act}"
+                        )
+                        bnd_rem_targets.append((y.arn, best_acc, step))
+
+        return edges, elev_targets, deny_rem_targets, bnd_rem_targets
 
     def outgoing(
-        self, arn: str, elev: bool, ignore_scps: bool
-    ) -> tuple[list[tuple[str, bool, Access, str]], list[tuple[str, Access, str]]]:
-        key = (arn, elev, ignore_scps)
+        self,
+        arn: str,
+        elev: bool,
+        denies_rem: bool,
+        bnd_rem: bool,
+        ignore_scps: bool,
+    ) -> tuple[
+        list[tuple[str, bool, bool, bool, Access, str]],
+        list[tuple[str, Access, str]],
+        list[tuple[str, Access, str]],
+        list[tuple[str, Access, str]],
+    ]:
+        key = (arn, elev, denies_rem, bnd_rem, ignore_scps)
         if key not in self._adj_cache:
-            edges, elevs = self._build_node_edges(self.by_arn[arn], elev, ignore_scps)
+            edges, elevs, deny_rems, bnd_rems = self._build_node_edges(
+                self.by_arn[arn], elev, denies_rem, bnd_rem, ignore_scps
+            )
             self._adj_cache[key] = edges
             self._elev_cache[key] = elevs
-        return self._adj_cache[key], self._elev_cache[key]
+            self._deny_rem_cache[key] = deny_rems
+            self._bnd_rem_cache[key] = bnd_rems
+        return (
+            self._adj_cache[key],
+            self._elev_cache[key],
+            self._deny_rem_cache[key],
+            self._bnd_rem_cache[key],
+        )
 
 
 def _run_dijkstra(
     graph: _ReachGraph,
     start: Principal,
     lifted_accts: frozenset[str],
-) -> dict[tuple[str, bool], tuple[Access, tuple[str, ...]]]:
-    best: dict[tuple[str, bool], tuple[Access, tuple[str, ...]]] = {
-        (start.arn, False): (Access.YES, ())
+) -> dict[tuple[str, bool, bool, bool], tuple[Access, tuple[str, ...]]]:
+    best: dict[tuple[str, bool, bool, bool], tuple[Access, tuple[str, ...]]] = {
+        (start.arn, False, False, False): (Access.YES, ())
     }
-    settled: dict[tuple[str, bool], tuple[Access, tuple[str, ...]]] = {}
-    elev_sources_by_target: dict[str, list[tuple[str, bool, Access, str]]] = {}
+    settled: dict[tuple[str, bool, bool, bool], tuple[Access, tuple[str, ...]]] = {}
+    settled_by_arn: dict[str, list[tuple[bool, bool, bool, Access, tuple[str, ...]]]] = {}
+    elev_sources: dict[str, list[tuple[tuple[str, bool, bool, bool], Access, str]]] = {}
+    deny_sources: dict[str, list[tuple[tuple[str, bool, bool, bool], Access, str]]] = {}
+    bnd_sources: dict[str, list[tuple[tuple[str, bool, bool, bool], Access, str]]] = {}
     seq = 0
-    heap: list[tuple[int, int, int, str, bool, tuple[str, ...]]] = [
-        (-int(Access.YES), 0, seq, start.arn, False, ())
+    heap: list[tuple[int, int, int, str, bool, bool, bool, tuple[str, ...]]] = [
+        (-int(Access.YES), 0, seq, start.arn, False, False, False, ())
     ]
 
     def _consider(
-        node_arn: str, node_elev: bool, acc: Access, steps: tuple[str, ...]
+        node_arn: str,
+        node_elev: bool,
+        node_d: bool,
+        node_b: bool,
+        acc: Access,
+        steps: tuple[str, ...],
     ) -> None:
         nonlocal seq
-        node = (node_arn, node_elev)
+        node = (node_arn, node_elev, node_d, node_b)
         if node in settled:
             return
         prev = best.get(node)
@@ -961,47 +1487,104 @@ def _run_dijkstra(
                 return
         best[node] = (acc, steps)
         seq += 1
-        heapq.heappush(heap, (-int(acc), len(steps), seq, node_arn, node_elev, steps))
+        heapq.heappush(
+            heap, (-int(acc), len(steps), seq, node_arn, node_elev, node_d, node_b, steps)
+        )
 
     while heap:
-        neg_acc, _, _, cur_arn, cur_elev, cur_steps = heapq.heappop(heap)
-        cur_node = (cur_arn, cur_elev)
+        neg_acc, _, _, cur_arn, cur_elev, cur_d, cur_b, cur_steps = heapq.heappop(heap)
+        cur_node = (cur_arn, cur_elev, cur_d, cur_b)
         if cur_node in settled:
             continue
         cur_acc = Access(-neg_acc)
         settled[cur_node] = (cur_acc, cur_steps)
+        settled_by_arn.setdefault(cur_arn, []).append((cur_elev, cur_d, cur_b, cur_acc, cur_steps))
 
         cur_acct = graph.by_arn[cur_arn].account_id
-        edges, elev_targets = graph.outgoing(cur_arn, cur_elev, cur_acct in lifted_accts)
-        for nxt_arn, nxt_elev, edge_acc, step_desc in edges:
-            new_acc = min(cur_acc, edge_acc)
-            _consider(nxt_arn, nxt_elev, new_acc, cur_steps + (step_desc,))
+        edges, elev_targets, deny_targets, bnd_targets = graph.outgoing(
+            cur_arn, cur_elev, cur_d, cur_b, cur_acct in lifted_accts
+        )
+        for nxt_arn, nxt_e, nxt_d, nxt_b, edge_acc, step_desc in edges:
+            _consider(nxt_arn, nxt_e, nxt_d, nxt_b, min(cur_acc, edge_acc), cur_steps + (step_desc,))
 
-        for target_arn, elev_acc, step_desc in elev_targets:
-            elev_sources_by_target.setdefault(target_arn, []).append(
-                (cur_arn, cur_elev, elev_acc, step_desc)
-            )
-            y_settled = settled.get((target_arn, False))
-            if y_settled is not None:
-                y_acc, y_steps = y_settled
-                _consider(
-                    target_arn,
-                    True,
-                    min(cur_acc, y_acc, elev_acc),
-                    _combine_steps(cur_steps, y_steps, step_desc),
-                )
+        for target_arn, flag_acc, step_desc in elev_targets:
+            elev_sources.setdefault(target_arn, []).append((cur_node, flag_acc, step_desc))
+            for ye, yd, yb, y_acc, y_steps in settled_by_arn.get(target_arn, ()):
+                if not ye:
+                    _consider(
+                        target_arn,
+                        True,
+                        yd,
+                        yb,
+                        min(cur_acc, y_acc, flag_acc),
+                        _combine_steps(cur_steps, y_steps, step_desc),
+                    )
+
+        for target_arn, flag_acc, step_desc in deny_targets:
+            deny_sources.setdefault(target_arn, []).append((cur_node, flag_acc, step_desc))
+            for ye, yd, yb, y_acc, y_steps in settled_by_arn.get(target_arn, ()):
+                if not yd:
+                    _consider(
+                        target_arn,
+                        ye,
+                        True,
+                        yb,
+                        min(cur_acc, y_acc, flag_acc),
+                        _combine_steps(cur_steps, y_steps, step_desc),
+                    )
+
+        for target_arn, flag_acc, step_desc in bnd_targets:
+            bnd_sources.setdefault(target_arn, []).append((cur_node, flag_acc, step_desc))
+            for ye, yd, yb, y_acc, y_steps in settled_by_arn.get(target_arn, ()):
+                if not yb:
+                    _consider(
+                        target_arn,
+                        ye,
+                        yd,
+                        True,
+                        min(cur_acc, y_acc, flag_acc),
+                        _combine_steps(cur_steps, y_steps, step_desc),
+                    )
 
         if not cur_elev:
-            for src_arn, src_elev, elev_acc, step_desc in elev_sources_by_target.get(
-                cur_arn, ()
-            ):
-                x_settled = settled.get((src_arn, src_elev))
-                if x_settled is not None:
-                    x_acc, x_steps = x_settled
+            for src_node, flag_acc, step_desc in elev_sources.get(cur_arn, ()):
+                x_res = settled.get(src_node)
+                if x_res is not None:
+                    x_acc, x_steps = x_res
                     _consider(
                         cur_arn,
                         True,
-                        min(x_acc, cur_acc, elev_acc),
+                        cur_d,
+                        cur_b,
+                        min(x_acc, cur_acc, flag_acc),
+                        _combine_steps(x_steps, cur_steps, step_desc),
+                    )
+
+        if not cur_d:
+            for src_node, flag_acc, step_desc in deny_sources.get(cur_arn, ()):
+                x_res = settled.get(src_node)
+                if x_res is not None:
+                    x_acc, x_steps = x_res
+                    _consider(
+                        cur_arn,
+                        cur_elev,
+                        True,
+                        cur_b,
+                        min(x_acc, cur_acc, flag_acc),
+                        _combine_steps(x_steps, cur_steps, step_desc),
+                    )
+
+        if not cur_b:
+            for src_node, flag_acc, step_desc in bnd_sources.get(cur_arn, ()):
+                x_res = settled.get(src_node)
+                if x_res is not None:
+                    x_acc, x_steps = x_res
+                    _consider(
+                        cur_arn,
+                        cur_elev,
+                        cur_d,
+                        True,
+                        min(x_acc, cur_acc, flag_acc),
                         _combine_steps(x_steps, cur_steps, step_desc),
                     )
 
@@ -1018,39 +1601,45 @@ def compute_reach(
     graph = _ReachGraph(snapshot, evaluator)
 
     org_members_by_mgmt: dict[str, set[str]] = {}
+    member_scps_accts: set[str] = set()
     for acct in snapshot.accounts:
         if (
-            acct.management_account_id
-            and acct.org_member is True
+            acct.org_member is True
             and acct.scps is not None
             and acct.account_id not in ignore_scps_accounts
         ):
-            org_members_by_mgmt.setdefault(acct.management_account_id, set()).add(
-                acct.account_id
-            )
+            member_scps_accts.add(acct.account_id)
+            if acct.management_account_id:
+                org_members_by_mgmt.setdefault(acct.management_account_id, set()).add(
+                    acct.account_id
+                )
 
     result: dict[str, list[Foothold]] = {}
 
     for start in graph.start_principals:
         settled_base = _run_dijkstra(graph, start, ignore_scps_accounts)
-        fh_map: dict[tuple[str, bool, bool], tuple[Access, tuple[str, ...]]] = {
-            (node_arn, node_elev, graph.by_arn[node_arn].account_id in ignore_scps_accounts): (
-                acc,
-                steps,
-            )
-            for (node_arn, node_elev), (acc, steps) in settled_base.items()
+        fh_map: dict[tuple[str, bool, bool, bool, bool], tuple[Access, tuple[str, ...]]] = {
+            (
+                node_arn,
+                node_e,
+                node_d,
+                node_b,
+                graph.by_arn[node_arn].account_id in ignore_scps_accounts,
+            ): (acc, steps)
+            for (node_arn, node_e, node_d, node_b), (acc, steps) in settled_base.items()
         }
 
+        lifted_from_mgmt: dict[str, Access] = {}
         if org_members_by_mgmt:
             best_lift_by_mgmt: dict[str, tuple[Access, tuple[str, ...]]] = {}
-            for (node_arn, node_elev), (node_acc, node_steps) in settled_base.items():
+            for (node_arn, node_e, node_d, node_b), (node_acc, node_steps) in settled_base.items():
                 node_p = graph.by_arn[node_arn]
                 mgmt_id = node_p.account_id
                 if mgmt_id not in org_members_by_mgmt:
                     continue
                 if not graph._could_id(
-                    node_p, "organizations:DetachPolicy", node_elev
-                ) and not graph._could_id(node_p, "organizations:UpdatePolicy", node_elev):
+                    node_p, "organizations:DetachPolicy", node_e
+                ) and not graph._could_id(node_p, "organizations:UpdatePolicy", node_e):
                     continue
                 org_res = Resource(
                     arn=f"arn:aws:organizations::{mgmt_id}:*",
@@ -1060,10 +1649,20 @@ def compute_reach(
                     any_resource=True,
                 )
                 d_acc = evaluator.access(
-                    node_p, "organizations:DetachPolicy", org_res, elevated=node_elev
+                    node_p,
+                    "organizations:DetachPolicy",
+                    org_res,
+                    elevated=node_e,
+                    denies_removed=node_d,
+                    boundary_removed=node_b,
                 )
                 u_acc = evaluator.access(
-                    node_p, "organizations:UpdatePolicy", org_res, elevated=node_elev
+                    node_p,
+                    "organizations:UpdatePolicy",
+                    org_res,
+                    elevated=node_e,
+                    denies_removed=node_d,
+                    boundary_removed=node_b,
                 )
                 if d_acc >= u_acc:
                     lift_act = "organizations:DetachPolicy"
@@ -1085,14 +1684,70 @@ def compute_reach(
                     best_lift_by_mgmt[mgmt_id] = (lift_acc, lift_steps)
 
             for mgmt_id, (lift_acc, lift_steps) in best_lift_by_mgmt.items():
-                lifted_set = ignore_scps_accounts | frozenset(org_members_by_mgmt[mgmt_id])
+                members = org_members_by_mgmt[mgmt_id]
+                for m_id in members:
+                    if lift_acc > lifted_from_mgmt.get(m_id, Access.NO):
+                        lifted_from_mgmt[m_id] = lift_acc
+                lifted_set = ignore_scps_accounts | frozenset(members)
                 settled_lifted = _run_dijkstra(graph, start, lifted_set)
-                for (node_arn, node_elev), (acc2, steps2) in settled_lifted.items():
+                for (node_arn, node_e, node_d, node_b), (acc2, steps2) in settled_lifted.items():
                     node_p = graph.by_arn[node_arn]
                     node_ignore = node_p.account_id in lifted_set
                     final_acc = min(lift_acc, acc2)
                     merged_steps = _merge_lift_steps(lift_steps, steps2)
-                    fkey = (node_arn, node_elev, node_ignore)
+                    fkey = (node_arn, node_e, node_d, node_b, node_ignore)
+                    prev_fh = fh_map.get(fkey)
+                    if prev_fh is None or (int(final_acc), -len(merged_steps)) > (
+                        int(prev_fh[0]),
+                        -len(prev_fh[1]),
+                    ):
+                        fh_map[fkey] = (final_acc, merged_steps)
+
+        if member_scps_accts:
+            best_leave_by_acct: dict[str, tuple[Access, tuple[str, ...]]] = {}
+            for (node_arn, node_e, node_d, node_b), (node_acc, node_steps) in settled_base.items():
+                node_p = graph.by_arn[node_arn]
+                acct_id = node_p.account_id
+                if acct_id not in member_scps_accts:
+                    continue
+                if lifted_from_mgmt.get(acct_id, Access.NO) == Access.YES:
+                    continue
+                if not graph._could_id(node_p, "organizations:LeaveOrganization", node_e):
+                    continue
+                leave_res = Resource(
+                    arn=f"arn:aws:organizations::{acct_id}:*",
+                    account_id=acct_id,
+                    policy=None,
+                    kind="other",
+                    any_resource=True,
+                )
+                perm_acc = evaluator.access(
+                    node_p,
+                    "organizations:LeaveOrganization",
+                    leave_res,
+                    elevated=node_e,
+                    denies_removed=node_d,
+                    boundary_removed=node_b,
+                )
+                leave_acc = min(node_acc, perm_acc, Access.MAYBE)
+                if leave_acc == Access.NO:
+                    continue
+                leave_steps = node_steps + (
+                    f"{graph._label(node_p)} lifts SCPs in {acct_id} via organizations:LeaveOrganization",
+                )
+                prev_leave = best_leave_by_acct.get(acct_id)
+                if prev_leave is None or -len(leave_steps) > -len(prev_leave[1]):
+                    best_leave_by_acct[acct_id] = (leave_acc, leave_steps)
+
+            for acct_id, (leave_acc, leave_steps) in best_leave_by_acct.items():
+                lifted_set = ignore_scps_accounts | frozenset({acct_id})
+                settled_lifted = _run_dijkstra(graph, start, lifted_set)
+                for (node_arn, node_e, node_d, node_b), (acc2, steps2) in settled_lifted.items():
+                    node_p = graph.by_arn[node_arn]
+                    node_ignore = node_p.account_id in lifted_set
+                    final_acc = min(leave_acc, acc2)
+                    merged_steps = _merge_lift_steps(leave_steps, steps2)
+                    fkey = (node_arn, node_e, node_d, node_b, node_ignore)
                     prev_fh = fh_map.get(fkey)
                     if prev_fh is None or (int(final_acc), -len(merged_steps)) > (
                         int(prev_fh[0]),
@@ -1103,18 +1758,22 @@ def compute_reach(
         footholds = [
             Foothold(
                 principal=graph.by_arn[node_arn],
-                elevated=node_elev,
+                elevated=node_e,
+                denies_removed=node_d,
+                boundary_removed=node_b,
                 access=acc,
                 steps=steps,
                 ignore_scps=node_ignore,
             )
-            for (node_arn, node_elev, node_ignore), (acc, steps) in fh_map.items()
+            for (node_arn, node_e, node_d, node_b, node_ignore), (acc, steps) in fh_map.items()
         ]
         footholds.sort(
             key=lambda f: (
                 -int(f.access),
                 len(f.steps),
                 f.elevated,
+                f.denies_removed,
+                f.boundary_removed,
                 f.ignore_scps,
                 f.principal.arn,
             )

@@ -291,3 +291,78 @@ def test_replicates_to_requires_objects() -> None:
     )
     with pytest.raises(SnapshotError, match="replicates_to"):
         parse_snapshot(raw)
+
+
+def test_empty_account_in_ebs_snapshot_arn_and_boundary_arn_and_pitr_days_and_regions() -> None:
+    from lastcopy.model import DynamoStore, EbsStore, account_of
+
+    assert account_of("arn:aws:ec2:us-east-1::snapshot/snap-1") == ""
+    assert account_of("arn:aws:s3:::my-bucket") == ""
+
+    pb_arn = f"arn:aws:iam::{ACCT1}:policy/MyBoundary"
+    s1 = parse_snapshot(
+        snapshot_dict(
+            account_dict(
+                ACCT1,
+                "a1",
+                principals=[
+                    user_dict(
+                        "alice",
+                        ACCT1,
+                        boundary=policy_doc(stmt("Allow", "*", "*")),
+                        boundary_arn=pb_arn,
+                    )
+                ],
+                stores=[
+                    dynamo_dict("tbl-default-pitr", pitr=True, pitr_days=None),
+                    dynamo_dict("tbl-35", pitr=True, pitr_days=35),
+                    ebs_dict(
+                        "vol-1",
+                        snapshots=[
+                            {
+                                "arn": "arn:aws:ec2:us-east-1::snapshot/snap-1",
+                                "created_at": "2026-12-20T00:00:00Z",
+                            }
+                        ],
+                    ),
+                ],
+            ),
+            regions=["us-east-1", "eu-west-1"],
+        )
+    )
+    s2 = parse_snapshot(
+        snapshot_dict(
+            account_dict(ACCT2, "a2"),
+            regions=["eu-west-1", "us-west-2"],
+        )
+    )
+    assert s1.accounts[0].principals[0].boundary_arn == pb_arn
+    d_default, d_35, ebs_s = s1.accounts[0].stores
+    assert isinstance(d_default, DynamoStore) and d_default.pitr_days == 1
+    assert isinstance(d_35, DynamoStore) and d_35.pitr_days == 35
+    assert isinstance(ebs_s, EbsStore) and ebs_s.snapshots[0].arn == "arn:aws:ec2:us-east-1::snapshot/snap-1"
+    merged = merge_snapshots([s1, s2])
+    assert merged.regions == ["us-east-1", "eu-west-1", "us-west-2"]
+
+    with pytest.raises(SnapshotError, match="pitr_days"):
+        parse_snapshot(
+            snapshot_dict(
+                account_dict(ACCT1, stores=[dynamo_dict("bad", pitr=True, pitr_days=-1)])
+            )
+        )
+
+
+def test_ebs_snapshot_arn_with_account_id_is_canonicalised() -> None:
+    vol = ebs_dict(
+        "vol-1",
+        snapshots=[
+            {
+                "arn": f"arn:aws:ec2:us-east-1:{ACCT1}:snapshot/snap-1",
+                "created_at": "2026-12-27T00:00:00Z",
+            }
+        ],
+    )
+    snap = parse_snapshot(
+        snapshot_dict(account_dict(ACCT1, principals=[user_dict("u", ACCT1)], stores=[vol]))
+    )
+    assert snap.accounts[0].stores[0].snapshots[0].arn == "arn:aws:ec2:us-east-1::snapshot/snap-1"

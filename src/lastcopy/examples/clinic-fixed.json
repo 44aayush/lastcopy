@@ -2,6 +2,7 @@
   "schema_version": 1,
   "collected_at": "2026-12-28T00:00:00Z",
   "warnings": [],
+  "regions": ["us-east-1"],
   "accounts": [
     {
       "account_id": "111111111111",
@@ -24,7 +25,8 @@
                 "Effect": "Deny",
                 "Action": [
                   "kms:ScheduleKeyDeletion",
-                  "kms:DeleteImportedKeyMaterial"
+                  "kms:DeleteImportedKeyMaterial",
+                  "organizations:LeaveOrganization"
                 ],
                 "Resource": "*"
               }
@@ -62,6 +64,7 @@
             }
           ],
           "boundary": null,
+          "boundary_arn": null,
           "trust": null,
           "access_keys": 1,
           "console_password": false,
@@ -95,6 +98,7 @@
             }
           ],
           "boundary": null,
+          "boundary_arn": null,
           "trust": {
             "Version": "2012-10-17",
             "Statement": [
@@ -135,6 +139,7 @@
             }
           ],
           "boundary": null,
+          "boundary_arn": null,
           "trust": {
             "Version": "2012-10-17",
             "Statement": [
@@ -181,6 +186,7 @@
             }
           ],
           "boundary": null,
+          "boundary_arn": null,
           "trust": {
             "Version": "2012-10-17",
             "Statement": [
@@ -218,6 +224,7 @@
             }
           ],
           "boundary": null,
+          "boundary_arn": null,
           "trust": {
             "Version": "2012-10-17",
             "Statement": [
@@ -264,6 +271,7 @@
             }
           ],
           "boundary": null,
+          "boundary_arn": null,
           "trust": {
             "Version": "2012-10-17",
             "Statement": [
@@ -312,6 +320,7 @@
             }
           ],
           "boundary": null,
+          "boundary_arn": null,
           "trust": {
             "Version": "2012-10-17",
             "Statement": [
@@ -427,6 +436,7 @@
           "kms_key_arn": null,
           "deletion_protection": true,
           "pitr": true,
+          "pitr_days": 35,
           "policy": null,
           "backups": []
         },
@@ -501,6 +511,7 @@
             }
           ],
           "boundary": null,
+          "boundary_arn": null,
           "trust": {
             "Version": "2012-10-17",
             "Statement": [

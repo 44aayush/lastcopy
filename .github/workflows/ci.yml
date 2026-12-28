@@ -15,6 +15,10 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
 
+    env:
+      # Without this, uv may pick a different interpreter than the matrix asks for.
+      UV_PYTHON: ${{ matrix.python-version }}
+
     steps:
       - uses: actions/checkout@v4
         with:

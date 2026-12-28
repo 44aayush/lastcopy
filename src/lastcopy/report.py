@@ -378,7 +378,10 @@ def _lead_paragraph(
         return None
     threatening = [r for r in cred_rows if r["any_threat"] > 0]
     if not threatening:
-        return "No single credential can erase any data store and all of its backups."
+        return (
+            "No single credential can erase any data store and all of its backups. "
+            "This does not prove that the backups restore. Test a restore."
+        )
 
     top = threatening[0]
     arn = top["arn"]
@@ -413,6 +416,18 @@ def _lead_paragraph(
             "after a wait of days."
         )
     return None
+
+
+def _warnings_summary(warnings: list[str]) -> str | None:
+    n = len(warnings)
+    if n == 0:
+        return None
+    noun = "1 thing" if n == 1 else f"{n} things"
+    verb = "needs" if n == 1 else "need"
+    return (
+        f"{noun} could not be read or {verb} attention, so the picture may be incomplete. "
+        "See Limits and warnings."
+    )
 
 
 def _threat_steps_for_store(threat: Threat) -> list[str]:
@@ -488,9 +503,15 @@ def _destruction_details(cr: CopyResult, *, collapsed_count: int) -> tuple[str, 
         if arn_match is not None:
             opt_arn = arn_match.group(0)
     elif not acts and cr.eventual == Access.MAYBE:
-        desc = "Encryption key is missing from snapshot"
-        if arn_match is not None:
-            opt_arn = arn_match.group(0)
+        expl = _clean(route.explanation).lower()
+        if "complete=false" in expl:
+            desc = "Replica may miss pre-replication objects"
+        elif "too old to stand in for today's data" in expl:
+            desc = "Copy is over 35 days old and too old to stand in for today's data"
+        else:
+            desc = "Encryption key is missing from snapshot"
+            if arn_match is not None:
+                opt_arn = arn_match.group(0)
     elif "s3:DeleteObject" in acts:
         desc = "Delete objects"
     elif "s3:PutObject" in acts:
@@ -525,6 +546,8 @@ def _destruction_details(cr: CopyResult, *, collapsed_count: int) -> tuple[str, 
         desc = "Delete the volume"
     elif "ec2:UnlockSnapshot" in acts and "ec2:DeleteSnapshot" in acts:
         desc = "Unlock governance lock and delete directly"
+    elif "ec2:LockSnapshot" in acts and "ec2:DeleteSnapshot" in acts:
+        desc = "Shorten governance lock and delete directly"
     elif "ec2:DeleteSnapshot" in acts:
         desc = "Delete directly"
     elif "backup:DeleteBackupVaultLockConfiguration" in acts:
@@ -664,6 +687,10 @@ def render_text(analysis: Analysis, plan: Plan | None = None, *, color: bool = F
     if lead:
         lines.append(lead)
 
+    warn_line = _warnings_summary(analysis.snapshot.warnings)
+    if warn_line:
+        lines.append(warn_line)
+
     counts = analysis.counts()
     if analysis.stores:
         lines.append(
@@ -777,11 +804,19 @@ def render_text(analysis: Analysis, plan: Plan | None = None, *, color: bool = F
             lines.append(f"Advice: {_clean(adv)}")
         lines.append("")
 
+    regions_str = (
+        ", ".join(_clean(r) for r in analysis.snapshot.regions)
+        if analysis.snapshot.regions
+        else "not recorded"
+    )
+    lines.append("Limits and warnings:")
+    lines.append(f"* Regions covered: {regions_str}")
+    lines.append("* The tool cannot show that a backup restores. Test restores regularly.")
     if analysis.snapshot.warnings:
         lines.append("Collection warnings:")
         for w in analysis.snapshot.warnings:
             lines.append(f"* {_clean(w)}")
-        lines.append("")
+    lines.append("")
 
     footer = f"Snapshot: {_format_utc_datetime(analysis.snapshot.collected_at)} | lastcopy {__version__}"
     lines.append(f"{_ANSI_DIM}{footer}{_ANSI_RESET}" if color else footer)
@@ -888,6 +923,7 @@ def render_json(analysis: Analysis, plan: Plan | None = None) -> str:
         "credentials": _credential_summary(analysis),
         "min_lock_days": analysis.min_lock_days,
         "plan": plan_payload,
+        "regions": list(analysis.snapshot.regions),
         "schema_version": 1,
         "stores": stores_payload,
         "tool_version": __version__,
@@ -1116,6 +1152,10 @@ def render_html(analysis: Analysis, plan: Plan | None = None) -> str:
     if lead:
         parts.append(f'<p class="lead">{_h(lead)}</p>')
 
+    warn_line = _warnings_summary(analysis.snapshot.warnings)
+    if warn_line:
+        parts.append(f'<p class="lead-warning">{_h(warn_line)}</p>')
+
     if not analysis.stores:
         parts.append(
             '<div class="card"><p>No data stores were present in the snapshot. '
@@ -1229,7 +1269,8 @@ def render_html(analysis: Analysis, plan: Plan | None = None) -> str:
             meta.append(f"{_plural(len(sr.threats), 'credential')} {verb}")
         if sr.no_backup:
             meta.append("no backup")
-        parts.append(f'<p class="muted">{_h(" \u00b7 ".join(meta))}</p>')
+        meta_line = _h(" \u00b7 ".join(meta))
+        parts.append(f'<p class="muted">{meta_line}</p>')
         parts.append(f"<p>{_h(_VERDICT_SENTENCES[sr.verdict])}</p>")
 
         for note in sr.notes:
@@ -1371,15 +1412,22 @@ def render_html(analysis: Analysis, plan: Plan | None = None) -> str:
         parts.append("</section>")
 
     # Limits and warnings
+    regions_str = (
+        ", ".join(analysis.snapshot.regions)
+        if analysis.snapshot.regions
+        else "not recorded"
+    )
     parts.append("<section>")
     parts.append("<h2>Limits and warnings</h2>")
     parts.append('<div class="card"><ul>')
     for w in analysis.snapshot.warnings:
         parts.append(f"<li>Warning: {_h(w)}</li>")
+    parts.append(f"<li>{_h(f'Regions covered: {regions_str}')}</li>")
     for limit_note in (
         "An SCP does not bind the AWS Organizations management account, and nothing but immutability binds the account root user.",
         "S3 Object Lock default retention covers only objects written after it was set; existing objects need S3 Batch Operations.",
         "Analysis assumes setting RDS automated backup retention to 0 deletes existing automated backups.",
+        "The tool cannot show that a backup restores. Test restores regularly.",
         "A snapshot describes one moment in time.",
     ):
         parts.append(f"<li>{_h(limit_note)}</li>")

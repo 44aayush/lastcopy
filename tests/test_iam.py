@@ -670,3 +670,118 @@ def test_backslash_in_username_and_linear_malformed_variables() -> None:
     evil_pol = inline_policy("evil", stmt("Allow", "s3:*", "arn:aws:s3:::bkt/" + ("${" * 40000)))
     assert _eval_single(policies=[evil_pol], res_arn="arn:aws:s3:::bkt/x") == Access.NO
     assert time.monotonic() - t0 < 0.5
+
+
+def test_null_key_policy_is_unknown_and_unreadable_allows_conditional() -> None:
+    readonly = [inline_policy("ro", stmt("Allow", "s3:GetObject", "*"))]
+    admin = [inline_policy("a", stmt("Allow", "kms:*", "*"))]
+    # null KMS key policy same-account: max(id_side, MAYBE) when SCP allows (or absent).
+    assert (
+        _eval_single(
+            policies=readonly,
+            res_policy=None,
+            res_kind="kms",
+            res_arn=f"arn:aws:kms:us-east-1:{ACCT1}:key/k1",
+            res_guard_arn=None,
+            action="kms:ScheduleKeyDeletion",
+        )
+        == Access.MAYBE
+    )
+    assert (
+        _eval_single(
+            policies=admin,
+            res_policy=None,
+            res_kind="kms",
+            res_arn=f"arn:aws:kms:us-east-1:{ACCT1}:key/k1",
+            res_guard_arn=None,
+            action="kms:ScheduleKeyDeletion",
+        )
+        == Access.YES
+    )
+    # SCP Deny still blocks even when KMS key policy is null.
+    scp_deny = [[policy_doc(stmt("Allow", "*", "*"), stmt("Deny", "kms:ScheduleKeyDeletion", "*"))]]
+    assert (
+        _eval_single(
+            policies=admin,
+            org_member=True,
+            scps=scp_deny,
+            res_policy=None,
+            res_kind="kms",
+            res_arn=f"arn:aws:kms:us-east-1:{ACCT1}:key/k1",
+            res_guard_arn=None,
+            action="kms:ScheduleKeyDeletion",
+        )
+        == Access.NO
+    )
+
+
+def test_cross_account_vault_actions_always_no() -> None:
+    id_pol = [inline_policy("bkp", stmt("Allow", "backup:*", "*"))]
+    open_vault_pol = policy_doc(stmt("Allow", "backup:*", "*", principal="*"))
+    for act in (
+        "backup:DeleteRecoveryPoint",
+        "backup:UpdateRecoveryPointLifecycle",
+        "backup:PutBackupVaultAccessPolicy",
+        "backup:DeleteBackupVaultAccessPolicy",
+        "backup:DeleteBackupVaultLockConfiguration",
+    ):
+        assert (
+            _eval_single(
+                policies=id_pol,
+                res_policy=open_vault_pol,
+                res_kind="vault",
+                res_arn=f"arn:aws:backup:us-east-1:{ACCT2}:backup-vault:v1",
+                res_guard_arn=f"arn:aws:backup:us-east-1:{ACCT2}:backup-vault:v1",
+                res_acct=ACCT2,
+                action=act,
+            )
+            == Access.NO
+        )
+
+
+def test_denies_removed_and_boundary_removed_flags() -> None:
+    snap = parse_snapshot(
+        snapshot_dict(
+            account_dict(
+                ACCT1,
+                org_member=True,
+                scps=[[policy_doc(stmt("Allow", "*", "*"), stmt("Deny", "ec2:*", "*"))]],
+                principals=[
+                    user_dict(
+                        "alice",
+                        ACCT1,
+                        policies=[
+                            inline_policy(
+                                "p",
+                                stmt("Allow", "*", "*"),
+                                stmt("Deny", "s3:DeleteObject", "*"),
+                            )
+                        ],
+                        boundary=policy_doc(stmt("Allow", "s3:*", "*")),
+                    )
+                ],
+                stores=[s3_dict("bkt")],
+            )
+        )
+    )
+    ev = Evaluator(snap)
+    alice = snap.accounts[0].principals[0]
+    s3_res = Resource(arn="arn:aws:s3:::bkt/o", account_id=ACCT1, policy=None, kind="s3")
+    rds_res = Resource(arn="*", account_id=ACCT1, policy=None, kind="other")
+    ec2_res = Resource(arn="*", account_id=ACCT1, policy=None, kind="other")
+
+    assert ev.access(alice, "s3:DeleteObject", s3_res) == Access.NO
+    assert ev.access(alice, "s3:DeleteObject", s3_res, denies_removed=True) == Access.YES
+    assert ev.access(alice, "rds:DeleteDBInstance", rds_res) == Access.NO
+    assert ev.access(alice, "rds:DeleteDBInstance", rds_res, boundary_removed=True) == Access.YES
+    # SCP Deny is unaffected by denies_removed.
+    assert (
+        ev.access(
+            alice,
+            "ec2:DeleteVolume",
+            ec2_res,
+            denies_removed=True,
+            boundary_removed=True,
+        )
+        == Access.NO
+    )

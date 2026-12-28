@@ -512,3 +512,31 @@ def test_same_vault_name_in_two_regions_gets_two_fixes() -> None:
         f"lock-vault:{ACCT1}:eu-west-1:Default",
     }
     assert plan.final_counts["survives"] == 2
+
+
+def test_scp_fix_blocks_leave_organization() -> None:
+    cmk = key_dict("cmk1", manager="CUSTOMER", origin="AWS_KMS")
+    raw = snapshot_dict(
+        account_dict(
+            ACCT1,
+            org_member=True,
+            principals=[_admin_user()],
+            keys=[cmk],
+            stores=[
+                s3_dict(
+                    "locked-cmk",
+                    versioning="Enabled",
+                    object_lock={
+                        "mode": "COMPLIANCE",
+                        "days": 30,
+                        "all_locked_until": "2027-01-27T00:00:00Z",
+                    },
+                    kms_key_arn=cmk["arn"],
+                )
+            ],
+        )
+    )
+    plan = plan_fixes(analyze(parse_snapshot(raw)))
+    scp_fix = next(f for f in plan.fixes if f.id.startswith("scp-deny-kms:"))
+    assert "organizations:LeaveOrganization" in scp_fix.commands[0]
+    assert plan.final_counts == {"erasable": 0, "conditional": 0, "delayed": 0, "survives": 1}

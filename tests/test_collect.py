@@ -278,6 +278,8 @@ def test_collect_full_moto_estate_and_analyze() -> None:
 
     ebs_store = next(s for s in acct.stores if isinstance(s, EbsStore) and s.name == vol_id)
     assert len(ebs_store.snapshots) == 1  # aws:backup:source-resource snapshot skipped
+    assert ebs_store.snapshots[0].arn.startswith(f"arn:aws:ec2:{region}::snapshot/")
+    assert raw["regions"] == [region]
 
     assert any(v.name == "main-vault" for v in acct.vaults)
 
@@ -699,10 +701,11 @@ def test_stubbed_org_scps_locks_pagination_kms_and_fallbacks() -> None:
     cust_pol = next(p for p in alice.policies if p.name == "CustPol")
     assert len(cust_pol.document["Statement"]) == 1
 
-    # KMS pending deletion skipped with warning
+    # KMS pending deletion skipped with warning; AccessDenied key policy -> unreadable-resource doc
     assert len(a.keys) == 1
     assert a.keys[0].arn == k_ok_arn
-    assert a.keys[0].policy is None
+    assert a.keys[0].policy is not None
+    assert a.keys[0].policy["Statement"][0]["Condition"] == {"Null": {"lastcopy:unreadable": "true"}}
     assert any(k_del_id in w and "pending deletion" in w.lower() for w in snap.warnings)
     assert all(":role/aws-service-role/" not in p.arn for p in a.principals)
 
@@ -1040,7 +1043,7 @@ def test_unknown_encryption_sentinels() -> None:
 
     # EC2 Encrypted volume & snapshot without KmsKeyId -> unknown-key:<arn>
     vol_arn = f"arn:aws:ec2:us-east-1:{acct}:volume/vol-enc"
-    ebs_snap_arn = f"arn:aws:ec2:us-east-1:{acct}:snapshot/snap-enc"
+    ebs_snap_arn = "arn:aws:ec2:us-east-1::snapshot/snap-enc"
     ss.client("ec2", "us-east-1")
     ec2_s = ss.stubbers[("ec2", "us-east-1")]
     ec2_s.add_response("describe_volumes", {"Volumes": [{"VolumeId": "vol-enc", "Encrypted": True}]})
@@ -1218,7 +1221,9 @@ def test_unreadable_permissions_yield_conditional_maybe() -> None:
     assert tbl.policy is not None
     assert tbl.policy["Statement"][0]["Principal"] == "*"
 
-    assert a.vaults[0].policy is None
+    assert a.vaults[0].policy is not None
+    assert a.vaults[0].policy["Statement"][0]["Principal"] == "*"
+    assert a.vaults[0].policy["Statement"][0]["Condition"] == {"Null": {"lastcopy:unreadable": "true"}}
 
     # Unreadable bucket/table/identity policies must yield conditional (not survives)
     analysis = analyze(snap)
@@ -1371,7 +1376,23 @@ def test_failed_describe_key_assumes_imported_material() -> None:
     _assert_calls_readonly_and_in_policy(ss.calls)
 
     assert raw["accounts"][0]["keys"] == [
-        {"arn": key_arn, "manager": "CUSTOMER", "origin": "EXTERNAL", "policy": None}
+        {
+            "arn": key_arn,
+            "manager": "CUSTOMER",
+            "origin": "EXTERNAL",
+            "policy": {
+                "Version": "2012-10-17",
+                "Statement": [
+                    {
+                        "Effect": "Allow",
+                        "Principal": "*",
+                        "Action": "*",
+                        "Resource": "*",
+                        "Condition": {"Null": {"lastcopy:unreadable": "true"}},
+                    }
+                ],
+            },
+        }
     ]
     assert any(key_arn in w and "DescribeKey" in w for w in raw["warnings"])
 
@@ -1524,3 +1545,375 @@ def test_empty_scp_level_sets_scps_null_with_warning() -> None:
     assert any("empty" in w.lower() for w in raw["warnings"])
     snap = parse_snapshot(raw)
     assert snap.accounts[0].scps is None
+
+
+def test_boundary_arn_collected_on_iam_principals() -> None:
+    ss = _new_stub_session()
+    acct = "111111111111"
+    pb_arn = f"arn:aws:iam::{acct}:policy/TeamBoundary"
+    pb_doc = json.dumps(
+        {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}]}
+    )
+    ss.client("sts", "us-east-1")
+    ss.stubbers[("sts", "us-east-1")].add_response(
+        "get_caller_identity",
+        {"UserId": "AIDATEST1234567890", "Account": acct, "Arn": f"arn:aws:iam::{acct}:user/alice"},
+    )
+    ss.client("iam", "us-east-1")
+    iam_s = ss.stubbers[("iam", "us-east-1")]
+    iam_s.add_response(
+        "get_account_authorization_details",
+        {
+            "UserDetailList": [
+                {
+                    "UserName": "alice",
+                    "Arn": f"arn:aws:iam::{acct}:user/alice",
+                    "PermissionsBoundary": {"PermissionsBoundaryArn": pb_arn},
+                }
+            ],
+            "Policies": [
+                {
+                    "Arn": pb_arn,
+                    "DefaultVersionId": "v1",
+                    "PolicyVersionList": [{"Document": pb_doc, "VersionId": "v1", "IsDefaultVersion": True}],
+                }
+            ],
+        },
+    )
+    iam_s.add_response("list_access_keys", {"AccessKeyMetadata": []})
+    iam_s.add_response("list_mfa_devices", {"MFADevices": []})
+    iam_s.add_client_error("get_login_profile", service_error_code="NoSuchEntity", http_status_code=404)
+    ss.client("organizations", "us-east-1")
+    ss.stubbers[("organizations", "us-east-1")].add_client_error(
+        "describe_organization", service_error_code="AWSOrganizationsNotInUseException", http_status_code=400
+    )
+    for service, operation, key in (
+        ("kms", "list_keys", "Keys"),
+        ("s3", "list_buckets", "Buckets"),
+        ("rds", "describe_db_instances", "DBInstances"),
+        ("dynamodb", "list_tables", "TableNames"),
+        ("ec2", "describe_volumes", "Volumes"),
+        ("backup", "list_backup_vaults", "BackupVaultList"),
+    ):
+        ss.client(service, "us-east-1")
+        ss.stubbers[(service, "us-east-1")].add_response(operation, {key: []})
+
+    snap = parse_snapshot(collect(ss, ["us-east-1"]))
+    assert snap.accounts[0].principals[0].boundary_arn == pb_arn
+
+
+def test_rp_lifecycle_delete_after_days_missing_is_encrypted_and_unresolvable_kms_alias() -> None:
+    ss = _new_stub_session()
+    acct = "111111111111"
+    created = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    prefix = f"arn:aws:backup:us-east-1:{acct}"
+    _empty_account(
+        ss,
+        s3=[{"Name": "alias-bkt"}],
+        dynamodb=["t-pitr"],
+        backup=[{"BackupVaultName": "v1", "BackupVaultArn": f"{prefix}:backup-vault:v1"}],
+    )
+
+    s3_s = ss.stubbers[("s3", "us-east-1")]
+    s3_s.add_response("get_bucket_location", {"LocationConstraint": ""}, {"Bucket": "alias-bkt"})
+    s3_s.add_response("get_bucket_versioning", {"Status": "Off"})
+    s3_s.add_client_error("get_object_lock_configuration", service_error_code="ObjectLockConfigurationNotFoundError", http_status_code=404)
+    s3_s.add_response(
+        "get_bucket_encryption",
+        {"ServerSideEncryptionConfiguration": {"Rules": [{"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "aws:kms", "KMSMasterKeyID": "alias/missing"}}]}},
+    )
+    ss.stubbers[("kms", "us-east-1")].add_client_error("describe_key", service_error_code="NotFoundException", http_status_code=404)
+    s3_s.add_client_error("get_bucket_policy", service_error_code="NoSuchBucketPolicy", http_status_code=404)
+    s3_s.add_client_error("get_bucket_replication", service_error_code="ReplicationConfigurationNotFoundError", http_status_code=404)
+
+    ddb_s = ss.stubbers[("dynamodb", "us-east-1")]
+    ddb_s.add_response("describe_table", {"Table": {"TableArn": f"arn:aws:dynamodb:us-east-1:{acct}:table/t-pitr"}})
+    ddb_s.add_response(
+        "describe_continuous_backups",
+        {
+            "ContinuousBackupsDescription": {
+                "ContinuousBackupsStatus": "ENABLED",
+                "PointInTimeRecoveryDescription": {
+                    "PointInTimeRecoveryStatus": "ENABLED",
+                    "RecoveryPeriodInDays": 14,
+                }
+            }
+        },
+    )
+    ddb_s.add_response("list_backups", {"BackupSummaries": []})
+    ddb_s.add_client_error("get_resource_policy", service_error_code="PolicyNotFoundException", http_status_code=404)
+
+    bkp_s = ss.stubbers[("backup", "us-east-1")]
+    bkp_s.add_client_error("get_backup_vault_access_policy", service_error_code="ResourceNotFoundException", http_status_code=404)
+    bkp_s.add_response(
+        "list_recovery_points_by_backup_vault",
+        {
+            "RecoveryPoints": [
+                {
+                    "RecoveryPointArn": f"{prefix}:recovery-point:days-only",
+                    "ResourceArn": "arn:aws:s3:::alias-bkt",
+                    "CreationDate": created,
+                    "Status": "COMPLETED",
+                    "Lifecycle": {"DeleteAfterDays": 10},
+                    # IsEncrypted omitted -> unknown-key:...
+                },
+                {
+                    "RecoveryPointArn": f"{prefix}:recovery-point:explicit-plain",
+                    "ResourceArn": "arn:aws:s3:::alias-bkt",
+                    "CreationDate": created - timedelta(days=1),
+                    "Status": "COMPLETED",
+                    "IsEncrypted": False,
+                },
+            ]
+        },
+    )
+
+    raw = collect(ss, ["us-east-1"])
+    snap = parse_snapshot(raw)
+    stores_by_name = {s.name: s for s in snap.accounts[0].stores}
+    assert stores_by_name["alias-bkt"].kms_key_arn == "unknown-key:arn:aws:s3:::alias-bkt"
+    assert stores_by_name["t-pitr"].pitr_days == 14
+
+    rps = {rp.arn.rsplit(":", 1)[-1]: rp for rp in snap.accounts[0].vaults[0].recovery_points}
+    assert rps["days-only"].delete_at == created + timedelta(days=10)
+    assert rps["days-only"].kms_key_arn == f"unknown-key:{prefix}:recovery-point:days-only"
+    assert rps["explicit-plain"].kms_key_arn is None
+
+
+def test_rds_mismatched_dbi_resource_id_and_pre_creation_recovery_points_ignored() -> None:
+    ss = _new_stub_session()
+    acct = "111111111111"
+    res_created = datetime(2026, 12, 10, 0, 0, 0, tzinfo=timezone.utc)
+    prefix = f"arn:aws:backup:us-east-1:{acct}"
+    db_arn = f"arn:aws:rds:us-east-1:{acct}:db:db1"
+    _empty_account(
+        ss,
+        s3=[{"Name": "recreated-bkt", "CreationDate": res_created}],
+        rds=[
+            {
+                "DBInstanceIdentifier": "db1",
+                "DBInstanceArn": db_arn,
+                "DbiResourceId": "db-CURRENT",
+                "Engine": "postgres",
+                "InstanceCreateTime": res_created,
+            }
+        ],
+        dynamodb=["recreated-tbl"],
+        ec2=[{"VolumeId": "vol-1", "CreateTime": res_created, "Encrypted": False}],
+        backup=[{"BackupVaultName": "v1", "BackupVaultArn": f"{prefix}:backup-vault:v1"}],
+    )
+
+    s3_s = ss.stubbers[("s3", "us-east-1")]
+    s3_s.add_response("get_bucket_location", {"LocationConstraint": ""})
+    s3_s.add_response("get_bucket_versioning", {"Status": "Off"})
+    s3_s.add_client_error("get_object_lock_configuration", service_error_code="ObjectLockConfigurationNotFoundError", http_status_code=404)
+    s3_s.add_client_error("get_bucket_encryption", service_error_code="ServerSideEncryptionConfigurationNotFoundError", http_status_code=404)
+    s3_s.add_client_error("get_bucket_policy", service_error_code="NoSuchBucketPolicy", http_status_code=404)
+    s3_s.add_client_error("get_bucket_replication", service_error_code="ReplicationConfigurationNotFoundError", http_status_code=404)
+
+    rds_s = ss.stubbers[("rds", "us-east-1")]
+    rds_s.add_response("describe_db_instance_automated_backups", {"DBInstanceAutomatedBackups": []})
+    rds_s.add_response(
+        "describe_db_snapshots",
+        {
+            "DBSnapshots": [
+                {
+                    "DBSnapshotIdentifier": "old-db-snap",
+                    "DBSnapshotArn": f"arn:aws:rds:us-east-1:{acct}:snapshot:old-db-snap",
+                    "DBInstanceIdentifier": "db1",
+                    "DbiResourceId": "db-OLD-INSTANCE",
+                    "Status": "available",
+                    "SnapshotCreateTime": res_created + timedelta(days=1),
+                },
+                {
+                    "DBSnapshotIdentifier": "cur-db-snap",
+                    "DBSnapshotArn": f"arn:aws:rds:us-east-1:{acct}:snapshot:cur-db-snap",
+                    "DBInstanceIdentifier": "db1",
+                    "DbiResourceId": "db-CURRENT",
+                    "Status": "available",
+                    "SnapshotCreateTime": res_created + timedelta(days=2),
+                },
+            ]
+        },
+    )
+
+    tbl_arn = f"arn:aws:dynamodb:us-east-1:{acct}:table/recreated-tbl"
+    ddb_s = ss.stubbers[("dynamodb", "us-east-1")]
+    ddb_s.add_response("describe_table", {"Table": {"TableArn": tbl_arn, "CreationDateTime": res_created}})
+    ddb_s.add_response("describe_continuous_backups", {})
+    ddb_s.add_response("list_backups", {"BackupSummaries": []})
+    ddb_s.add_client_error("get_resource_policy", service_error_code="PolicyNotFoundException", http_status_code=404)
+
+    ec2_s = ss.stubbers[("ec2", "us-east-1")]
+    ec2_s.add_response("describe_snapshots", {"Snapshots": []})
+
+    vol_arn = f"arn:aws:ec2:us-east-1:{acct}:volume/vol-1"
+    bkp_s = ss.stubbers[("backup", "us-east-1")]
+    bkp_s.add_client_error("get_backup_vault_access_policy", service_error_code="ResourceNotFoundException", http_status_code=404)
+    bkp_s.add_response(
+        "list_recovery_points_by_backup_vault",
+        {
+            "RecoveryPoints": [
+                {
+                    "RecoveryPointArn": f"{prefix}:recovery-point:rp-old-s3",
+                    "ResourceArn": "arn:aws:s3:::recreated-bkt",
+                    "CreationDate": res_created - timedelta(days=5),
+                    "Status": "COMPLETED",
+                    "IsEncrypted": False,
+                },
+                {
+                    "RecoveryPointArn": f"{prefix}:recovery-point:rp-old-rds",
+                    "ResourceArn": db_arn,
+                    "CreationDate": res_created - timedelta(days=5),
+                    "Status": "COMPLETED",
+                    "IsEncrypted": False,
+                },
+                {
+                    "RecoveryPointArn": f"{prefix}:recovery-point:rp-old-ddb",
+                    "ResourceArn": tbl_arn,
+                    "CreationDate": res_created - timedelta(days=5),
+                    "Status": "COMPLETED",
+                    "IsEncrypted": False,
+                },
+                {
+                    "RecoveryPointArn": f"{prefix}:recovery-point:rp-old-ebs",
+                    "ResourceArn": vol_arn,
+                    "CreationDate": res_created - timedelta(days=5),
+                    "Status": "COMPLETED",
+                    "IsEncrypted": False,
+                },
+            ]
+        },
+    )
+
+    raw = collect(ss, ["us-east-1"])
+    snap = parse_snapshot(raw)
+    db_store = next(s for s in snap.accounts[0].stores if s.name == "db1")
+    assert [s.arn.rsplit(":", 1)[-1] for s in db_store.snapshots] == ["cur-db-snap"]
+    assert snap.accounts[0].vaults[0].recovery_points == []
+    for r_arn in ("arn:aws:s3:::recreated-bkt", db_arn, tbl_arn, vol_arn):
+        assert any(r_arn in w and "created before" in w.lower() for w in raw["warnings"])
+
+
+@mock_aws
+def test_collector_access_denied_property() -> None:
+    region = "us-east-1"
+    setup = boto3.Session(region_name=region)
+
+    iam = setup.client("iam")
+    iam.create_group(GroupName="ops-group")
+    iam.put_group_policy(
+        GroupName="ops-group",
+        PolicyName="ops-destroy",
+        PolicyDocument=json.dumps(
+            {
+                "Version": "2012-10-17",
+                "Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}],
+            }
+        ),
+    )
+    iam.create_user(UserName="alice")
+    iam.add_user_to_group(GroupName="ops-group", UserName="alice")
+    iam.create_access_key(UserName="alice")
+    iam.create_user(UserName="reader")
+
+    kms = setup.client("kms")
+    key_meta = kms.create_key(Description="data key")["KeyMetadata"]
+    kms.create_alias(AliasName="alias/data-key", TargetKeyId=key_meta["KeyId"])
+
+    s3 = setup.client("s3")
+    s3.create_bucket(Bucket="versioned-bkt")
+    s3.put_bucket_versioning(Bucket="versioned-bkt", VersioningConfiguration={"Status": "Enabled"})
+    s3.put_bucket_encryption(
+        Bucket="versioned-bkt",
+        ServerSideEncryptionConfiguration={
+            "Rules": [
+                {
+                    "ApplyServerSideEncryptionByDefault": {
+                        "SSEAlgorithm": "aws:kms",
+                        "KMSMasterKeyID": "alias/data-key",
+                    }
+                }
+            ]
+        },
+    )
+    s3.create_bucket(Bucket="locked-bkt", ObjectLockEnabledForBucket=True)
+    s3.put_bucket_versioning(Bucket="locked-bkt", VersioningConfiguration={"Status": "Enabled"})
+    s3.put_object_lock_configuration(
+        Bucket="locked-bkt",
+        ObjectLockConfiguration={
+            "ObjectLockEnabled": "Enabled",
+            "Rule": {"DefaultRetention": {"Mode": "COMPLIANCE", "Days": 30}},
+        },
+    )
+
+    rds = setup.client("rds")
+    rds.create_db_instance(
+        DBInstanceIdentifier="app-db",
+        DBInstanceClass="db.t3.micro",
+        Engine="postgres",
+        BackupRetentionPeriod=0,
+        DeletionProtection=False,
+    )
+    rds.create_db_snapshot(DBSnapshotIdentifier="app-db-snap", DBInstanceIdentifier="app-db")
+
+    ddb = setup.client("dynamodb")
+    ddb.create_table(
+        TableName="orders",
+        KeySchema=[{"AttributeName": "id", "KeyType": "HASH"}],
+        AttributeDefinitions=[{"AttributeName": "id", "AttributeType": "S"}],
+        BillingMode="PAY_PER_REQUEST",
+    )
+    ddb.update_continuous_backups(
+        TableName="orders",
+        PointInTimeRecoverySpecification={"PointInTimeRecoveryEnabled": True},
+    )
+
+    ec2 = setup.client("ec2")
+    vol_id = ec2.create_volume(AvailabilityZone="us-east-1a", Size=10)["VolumeId"]
+    ec2.create_snapshot(VolumeId=vol_id, Description="manual snap")
+
+    backup = setup.client("backup")
+    backup.create_backup_vault(BackupVaultName="main-vault")
+
+    fixed_now = datetime(2026, 12, 28, 0, 0, 0, tzinfo=timezone.utc)
+    base_session = boto3.Session(region_name=region)
+    recorded_calls = _attach_call_recorder(base_session)
+    base_raw = collect(base_session, [region], now=fixed_now)
+    base_analysis = analyze(parse_snapshot(base_raw))
+    base_by_name = {sr.store.name: sr for sr in base_analysis.stores}
+
+    fatal_ops = {("sts", "GetCallerIdentity"), ("iam", "GetAccountAuthorizationDetails")}
+    non_fatal_ops = [op for op in dict.fromkeys(recorded_calls) if op not in fatal_ops]
+    assert non_fatal_ops
+
+    for fail_svc, fail_op in non_fatal_ops:
+        fail_session = boto3.Session(region_name=region)
+
+        def _deny(model, **kwargs) -> None:
+            if model.service_model.service_name == fail_svc and model.name == fail_op:
+                raise ClientError(
+                    {"Error": {"Code": "AccessDenied", "Message": "Simulated AccessDenied"}},
+                    model.name,
+                )
+
+        fail_session.events.register("before-call", _deny)
+        fail_raw = collect(fail_session, [region], now=fixed_now)
+        fail_analysis = analyze(parse_snapshot(fail_raw))
+        fail_by_name = {sr.store.name: sr for sr in fail_analysis.stores}
+
+        for store_name, base_sr in base_by_name.items():
+            if store_name not in fail_by_name:
+                assert any(fail_op in w for w in fail_raw["warnings"]), (
+                    f"{store_name} disappeared on {fail_svc}:{fail_op} without warning naming {fail_op}"
+                )
+            else:
+                fail_sr = fail_by_name[store_name]
+                if base_sr.verdict != "survives":
+                    assert fail_sr.verdict != "survives", (
+                        f"{store_name} became survives when {fail_svc}:{fail_op} denied"
+                    )
+                if base_sr.basis != "immutable":
+                    assert fail_sr.basis != "immutable", (
+                        f"{store_name} became immutable when {fail_svc}:{fail_op} denied"
+                    )

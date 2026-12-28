@@ -21,7 +21,7 @@ from lastcopy.model import (
     Store,
     Vault,
 )
-from lastcopy.reach import Foothold, compute_reach, synthetic_admin
+from lastcopy.reach import Foothold, compute_reach, is_synthetic_admin
 
 Speed = Literal["fast", "slow"]
 
@@ -58,7 +58,7 @@ _DYNAMO_ITEM_ACTIONS: frozenset[str] = frozenset(
     }
 )
 
-_ActorKey = tuple[str, bool, bool]
+_ActorKey = tuple[str, bool, bool, bool, bool]
 
 
 @dataclass(frozen=True)
@@ -147,8 +147,10 @@ class _ActionOption:
 
     access: Access
     edit_cost: int  # 0 = direct, 1 = delete policy, 2 = put policy, 3 = delete + put
-    # Candidate actor triples (del_actor, put_actor, exec_actor) achieving `access`
-    actors: tuple[tuple[_ActorKey | None, _ActorKey | None, _ActorKey | None], ...]
+    # Independent actor key pools per role (del, put, exec) achieving `access`.
+    del_actors: tuple[_ActorKey, ...]
+    put_actors: tuple[_ActorKey, ...]
+    exec_actors: tuple[_ActorKey, ...]
     guard_kind: str
     guard_target: str
     action: str
@@ -194,23 +196,35 @@ class _EngineCtx:
         snapshot: Snapshot,
         evaluator: Evaluator,
         reach: dict[str, list[Foothold]],
-        extra_actors: list[tuple[Principal, bool, bool]],
+        extra_actors: list[tuple[Principal, bool, bool, bool, bool]] = (),  # type: ignore[assignment]
     ) -> None:
         self.snapshot = snapshot
         self.evaluator = evaluator
         self.multi_account = len(snapshot.accounts) > 1
-        self.actors: dict[_ActorKey, tuple[Principal, bool, bool]] = {}
+        self.actors: dict[_ActorKey, tuple[Principal, bool, bool, bool, bool]] = {}
 
         for footholds in reach.values():
             for fh in footholds:
-                akey: _ActorKey = (fh.principal.arn, fh.elevated, fh.ignore_scps)
+                akey: _ActorKey = (
+                    fh.principal.arn,
+                    fh.elevated,
+                    fh.ignore_scps,
+                    fh.denies_removed,
+                    fh.boundary_removed,
+                )
                 if akey not in self.actors:
-                    self.actors[akey] = (fh.principal, fh.elevated, fh.ignore_scps)
+                    self.actors[akey] = (
+                        fh.principal,
+                        fh.elevated,
+                        fh.ignore_scps,
+                        fh.denies_removed,
+                        fh.boundary_removed,
+                    )
 
-        for p, elev, ign in extra_actors:
-            akey = (p.arn, elev, ign)
+        for p, elev, ign, den_rem, bnd_rem in extra_actors:
+            akey = (p.arn, elev, ign, den_rem, bnd_rem)
             if akey not in self.actors:
-                self.actors[akey] = (p, elev, ign)
+                self.actors[akey] = (p, elev, ign, den_rem, bnd_rem)
 
         self._capable_cache: dict[
             tuple[Any, ...], tuple[dict[str, Any] | None, dict[_ActorKey, Access]]
@@ -221,7 +235,7 @@ class _EngineCtx:
         ] = {}
 
     def label(self, p: Principal) -> str:
-        if p.arn.endswith(":user/lastcopy-synthetic-admin"):
+        if is_synthetic_admin(p):
             return p.name
         if self.multi_account:
             return f"{p.name} ({p.account_id})"
@@ -260,8 +274,16 @@ class _EngineCtx:
 
         out: dict[_ActorKey, Access] = {}
         ev = self.evaluator
-        for akey, (p, elev, ign) in self.actors.items():
-            acc = ev.access(p, action, resource, elevated=elev, ignore_scps=ign)
+        for akey, (p, elev, ign, den_rem, bnd_rem) in self.actors.items():
+            acc = ev.access(
+                p,
+                action,
+                resource,
+                elevated=elev,
+                ignore_scps=ign,
+                denies_removed=den_rem,
+                boundary_removed=bnd_rem,
+            )
             if acc > Access.NO:
                 out[akey] = acc
         self._capable_cache[key] = (resource.policy, out)
@@ -281,7 +303,7 @@ class _EngineCtx:
 
         out: dict[_ActorKey, Access] = {}
         ev = self.evaluator
-        for akey, (p, elev, ign) in self.actors.items():
+        for akey, (p, elev, ign, den_rem, bnd_rem) in self.actors.items():
             pol = self._allow_all_policy(resource.kind, p.arn)
             allow_res = Resource(
                 arn=resource.arn,
@@ -291,7 +313,15 @@ class _EngineCtx:
                 guard_arn=resource.guard_arn,
                 any_resource=resource.any_resource,
             )
-            acc = ev.access(p, action, allow_res, elevated=elev, ignore_scps=ign)
+            acc = ev.access(
+                p,
+                action,
+                allow_res,
+                elevated=elev,
+                ignore_scps=ign,
+                denies_removed=den_rem,
+                boundary_removed=bnd_rem,
+            )
             if acc > Access.NO:
                 out[akey] = acc
         self._allow_all_eval_cache[key] = (None, out)
@@ -318,7 +348,7 @@ def _eval_action_for_group(
     direct_cap = ctx.capable(action, resource)
 
     best_direct = Access.NO
-    direct_actors: list[tuple[_ActorKey | None, _ActorKey | None, _ActorKey | None]] = []
+    direct_actors: list[_ActorKey] = []
 
     if len(direct_cap) <= len(reach_map):
         for akey, perm in direct_cap.items():
@@ -328,9 +358,9 @@ def _eval_action_for_group(
             acc = min(cap, r_acc, perm)
             if acc > best_direct:
                 best_direct = acc
-                direct_actors = [(None, None, akey)]
+                direct_actors = [akey]
             elif acc == best_direct and acc > Access.NO:
-                direct_actors.append((None, None, akey))
+                direct_actors.append(akey)
     else:
         for akey in group.ordered_keys:
             r_acc = reach_map[akey]
@@ -342,9 +372,9 @@ def _eval_action_for_group(
             acc = min(cap, r_acc, perm)
             if acc > best_direct:
                 best_direct = acc
-                direct_actors = [(None, None, akey)]
+                direct_actors = [akey]
             elif acc == best_direct and acc > Access.NO:
-                direct_actors.append((None, None, akey))
+                direct_actors.append(akey)
 
     if best_direct == cap or best_direct == Access.YES or resource.kind not in _GUARD_ACTIONS:
         if best_direct == Access.NO:
@@ -352,7 +382,9 @@ def _eval_action_for_group(
         return _ActionOption(
             access=best_direct,
             edit_cost=0,
-            actors=tuple(direct_actors),
+            del_actors=(),
+            put_actors=(),
+            exec_actors=tuple(direct_actors),
             guard_kind=resource.kind,
             guard_target=resource.guard_arn or resource.arn,
             action=action,
@@ -400,7 +432,9 @@ def _eval_action_for_group(
 
     best_acc = best_direct
     best_cost = 0
-    best_actors = list(direct_actors)
+    best_del: list[_ActorKey] = []
+    best_put: list[_ActorKey] = []
+    best_exec: list[_ActorKey] = list(direct_actors)
 
     del_acc = Access.NO
     del_keys: list[_ActorKey] = []
@@ -420,7 +454,9 @@ def _eval_action_for_group(
             if after_del > best_acc:
                 best_acc = after_del
                 best_cost = 1
-                best_actors = [(d_k, None, e_k) for d_k in del_keys for e_k in exec_keys]
+                best_del = list(del_keys)
+                best_put = []
+                best_exec = list(exec_keys)
 
     put_acc, put_keys = _best_in_cap(ctx.capable(put_act, guard_res))
     put_del_keys: list[_ActorKey] = []
@@ -442,7 +478,7 @@ def _eval_action_for_group(
     if eff_put_acc > best_acc:
         use_del = put_via_del_acc > put_acc
         active_put_keys = put_del_keys if use_del else put_keys
-        active_del_keys: list[_ActorKey | None] = list(del_keys) if use_del else [None]
+        active_del_keys = list(del_keys) if use_del else []
         edit_cost = 3 if use_del else 2
 
         is_outside_bypass = (resource.kind == "s3") or (
@@ -453,30 +489,27 @@ def _eval_action_for_group(
             if after_put > best_acc:
                 best_acc = after_put
                 best_cost = edit_cost
-                best_actors = [
-                    (d_k, p_k, None)
-                    for d_k in active_del_keys
-                    for p_k in active_put_keys
-                ]
+                best_del = active_del_keys
+                best_put = list(active_put_keys)
+                best_exec = []
         else:
             allow_acc, allow_keys = _best_in_cap(ctx.capable_with_put_allow(action, resource))
             after_put = min(cap, eff_put_acc, allow_acc)
             if after_put > best_acc:
                 best_acc = after_put
                 best_cost = edit_cost
-                best_actors = [
-                    (d_k, p_k, e_k)
-                    for d_k in active_del_keys
-                    for p_k in active_put_keys
-                    for e_k in allow_keys
-                ]
+                best_del = active_del_keys
+                best_put = list(active_put_keys)
+                best_exec = list(allow_keys)
 
     if best_acc == Access.NO:
         return None
     return _ActionOption(
         access=best_acc,
         edit_cost=best_cost,
-        actors=tuple(best_actors),
+        del_actors=tuple(best_del),
+        put_actors=tuple(best_put),
+        exec_actors=tuple(best_exec),
         guard_kind=resource.kind,
         guard_target=guard_arn,
         action=action,
@@ -545,18 +578,23 @@ def _materialize_route(
             explanation=plan.explanation,
         )
 
+    def _fh_sort_key(k: _ActorKey) -> tuple[Any, ...]:
+        fh = fh_by_actor[k]
+        return (
+            len(fh.steps),
+            fh.elevated,
+            fh.denies_removed,
+            fh.boundary_removed,
+            fh.ignore_scps,
+            fh.principal.arn,
+        )
+
     # Check if a single direct foothold achieves plan.access on all parts (no policy edits).
     if all(opt.edit_cost == 0 for opt in plan.part_options):
-        exec_sets = [
-            {e_k for _, _, e_k in opt.actors if e_k is not None}
-            for opt in plan.part_options
-        ]
+        exec_sets = [set(opt.exec_actors) for opt in plan.part_options]
         common = set.intersection(*exec_sets) if exec_sets else set()
         if common:
-            best_fh = min(
-                (fh_by_actor[k] for k in common),
-                key=lambda f: (len(f.steps), f.elevated, f.ignore_scps, f.principal.arn),
-            )
+            best_fh = fh_by_actor[min(common, key=_fh_sort_key)]
             return Route(
                 actions=plan.actions,
                 access=plan.access,
@@ -572,17 +610,9 @@ def _materialize_route(
     distinct_actors: set[str] = set()
 
     for opt in plan.part_options:
-        # Pick the actor triple with the fewest total reach steps for this credential.
-        best_triple: tuple[_ActorKey | None, _ActorKey | None, _ActorKey | None] | None = None
-        best_len = 10**9
-        for triple in opt.actors:
-            keys_in_triple = {k for k in triple if k is not None}
-            total_len = sum(len(fh_by_actor[k].steps) for k in keys_in_triple)
-            if total_len < best_len:
-                best_len = total_len
-                best_triple = triple
-        assert best_triple is not None
-        d_k, p_k, e_k = best_triple
+        d_k = min(opt.del_actors, key=_fh_sort_key) if opt.del_actors else None
+        p_k = min(opt.put_actors, key=_fh_sort_key) if opt.put_actors else None
+        e_k = min(opt.exec_actors, key=_fh_sort_key) if opt.exec_actors else None
 
         pol_label = _GUARD_POLICY_LABELS.get(opt.guard_kind, "policy")
         put_act, del_act = _GUARD_ACTIONS.get(opt.guard_kind, ("", None))
@@ -985,18 +1015,22 @@ def _ebs_snapshot_plans(
             plans.append(p)
     else:
         if snap.lock.mode == "governance":
-            p_gov = _plan_all(
-                ctx,
-                group,
-                [
-                    ("ec2:UnlockSnapshot", snap_res, Access.YES),
-                    ("ec2:DeleteSnapshot", snap_res, Access.YES),
-                ],
-                speed="fast",
-                explanation=f"Unlock governance lock and delete EBS snapshot {snap.arn}",
-            )
-            if p_gov is not None:
-                plans.append(p_gov)
+            for unlock_act, desc in (
+                ("ec2:UnlockSnapshot", f"Unlock governance lock and delete EBS snapshot {snap.arn}"),
+                ("ec2:LockSnapshot", f"Shorten governance lock and delete EBS snapshot {snap.arn}"),
+            ):
+                p_gov = _plan_all(
+                    ctx,
+                    group,
+                    [
+                        (unlock_act, snap_res, Access.YES),
+                        ("ec2:DeleteSnapshot", snap_res, Access.YES),
+                    ],
+                    speed="fast",
+                    explanation=desc,
+                )
+                if p_gov is not None:
+                    plans.append(p_gov)
         rem = (
             (snap.lock.expires_at - collected_at)
             if snap.lock.expires_at is not None
@@ -1102,6 +1136,87 @@ def _threat_steps_count(threat: Threat) -> int:
     return len(seen)
 
 
+def _is_stale_copy(created_at: datetime | None, collected_at: datetime) -> bool:
+    return created_at is not None and (collected_at - created_at) > timedelta(days=35)
+
+
+def _stale_plan(label: str, created_at: datetime, collected_at: datetime) -> _RoutePlan:
+    age_days = (collected_at - created_at).days
+    return _RoutePlan(
+        actions=(),
+        access=Access.MAYBE,
+        speed="fast",
+        explanation=(
+            f"{label} is {age_days} days old: too old to stand in for today's data "
+            "(no permission needed)"
+        ),
+        part_options=(),
+    )
+
+
+def _is_safe_key(kms_key_arn: str | None, keys_by_arn: dict[str, Key]) -> bool:
+    if kms_key_arn is None:
+        return True
+    if ":alias/aws/" in kms_key_arn or kms_key_arn.startswith("alias/aws/"):
+        return True
+    key = keys_by_arn.get(kms_key_arn)
+    return key is not None and key.manager == "AWS"
+
+
+def _is_copy_immutable(
+    spec: tuple[str, object],
+    keys_by_arn: dict[str, Key],
+    collected_at: datetime,
+    min_lock_days: int,
+) -> bool:
+    """Return True if this backup copy survives structurally from locks alone."""
+    kind_tag, payload = spec
+    if kind_tag == "s3_versions":
+        s: S3Store = payload  # type: ignore[assignment]
+        return (
+            s.versioning == "Enabled"
+            and s.object_lock is not None
+            and s.object_lock.mode == "COMPLIANCE"
+            and s.object_lock.all_locked_until is not None
+            and (s.object_lock.all_locked_until - collected_at) >= timedelta(days=min_lock_days)
+            and _is_safe_key(s.kms_key_arn, keys_by_arn)
+        )
+    if kind_tag == "s3_replica":
+        dest_s: S3Store = payload[0]  # type: ignore[index]
+        complete: bool = payload[1]  # type: ignore[index]
+        return (
+            complete
+            and dest_s.versioning == "Enabled"
+            and dest_s.object_lock is not None
+            and dest_s.object_lock.mode == "COMPLIANCE"
+            and dest_s.object_lock.all_locked_until is not None
+            and (dest_s.object_lock.all_locked_until - collected_at) >= timedelta(days=min_lock_days)
+            and _is_safe_key(dest_s.kms_key_arn, keys_by_arn)
+        )
+    if kind_tag == "ebs_snap":
+        es, idx = payload  # type: ignore[misc]
+        snap = es.snapshots[idx]
+        return (
+            not _is_stale_copy(snap.created_at, collected_at)
+            and snap.lock is not None
+            and snap.lock.mode == "compliance"
+            and snap.lock.expires_at is not None
+            and (snap.lock.expires_at - collected_at) >= timedelta(days=min_lock_days)
+            and _is_safe_key(snap.kms_key_arn, keys_by_arn)
+        )
+    if kind_tag == "backup_rp":
+        vault, rp = payload  # type: ignore[misc]
+        return (
+            not _is_stale_copy(rp.created_at, collected_at)
+            and vault.locked
+            and vault.lock_date is not None
+            and vault.lock_date <= collected_at
+            and (rp.delete_at is None or (rp.delete_at - collected_at) >= timedelta(days=min_lock_days))
+            and _is_safe_key(rp.kms_key_arn, keys_by_arn)
+        )
+    return False
+
+
 def _copy_plans(
     spec: tuple[str, object],
     ctx: _EngineCtx,
@@ -1164,7 +1279,12 @@ def _copy_plans(
             speed="fast",
             explanation=f"Delete RDS snapshot {snap.arn}",
         )
-        return ([p] if p is not None else []) + _key_plans(
+        stale = (
+            [_stale_plan(f"RDS snapshot {snap.arn}", snap.created_at, collected_at)]
+            if _is_stale_copy(snap.created_at, collected_at)
+            else []
+        )
+        return ([p] if p is not None else []) + stale + _key_plans(
             snap.kms_key_arn, keys_by_arn, ctx, group
         )
     if kind_tag == "ddb_live":
@@ -1177,6 +1297,7 @@ def _copy_plans(
         tbl_res = Resource(
             arn=ds.arn, account_id=ds.account_id, policy=ds.policy, kind="dynamodb"
         )
+        pitr_plans: list[_RoutePlan] = []
         p = _plan_single(
             ctx,
             group,
@@ -1185,9 +1306,23 @@ def _copy_plans(
             speed="fast",
             explanation=f"Disable DynamoDB PITR on {ds.name}",
         )
-        return ([p] if p is not None else []) + _key_plans(
-            ds.kms_key_arn, keys_by_arn, ctx, group
-        )
+        if p is not None:
+            pitr_plans.append(p)
+        pitr_spd = _speed_from_remaining(timedelta(days=ds.pitr_days), min_lock_days)
+        if pitr_spd is not None:
+            pitr_plans.append(
+                _RoutePlan(
+                    actions=(),
+                    access=Access.YES,
+                    speed=pitr_spd,
+                    explanation=(
+                        f"DynamoDB PITR window on {ds.name} ({ds.pitr_days}d) slides past good data "
+                        "(no permission needed)"
+                    ),
+                    part_options=(),
+                )
+            )
+        return pitr_plans + _key_plans(ds.kms_key_arn, keys_by_arn, ctx, group)
     if kind_tag == "ddb_bak":
         ds, idx = payload  # type: ignore[misc]
         bak = ds.backups[idx]
@@ -1200,7 +1335,12 @@ def _copy_plans(
             speed="fast",
             explanation=f"Delete DynamoDB backup {bak.arn}",
         )
-        return ([p] if p is not None else []) + _key_plans(
+        stale = (
+            [_stale_plan(f"DynamoDB backup {bak.arn}", bak.created_at, collected_at)]
+            if _is_stale_copy(bak.created_at, collected_at)
+            else []
+        )
+        return ([p] if p is not None else []) + stale + _key_plans(
             ds.kms_key_arn, keys_by_arn, ctx, group
         )
     if kind_tag == "ebs_live":
@@ -1211,14 +1351,28 @@ def _copy_plans(
     if kind_tag == "ebs_snap":
         es, idx = payload  # type: ignore[misc]
         snap = es.snapshots[idx]
-        return _ebs_snapshot_plans(
-            es, idx, ctx, group, collected_at, min_lock_days
-        ) + _key_plans(snap.kms_key_arn, keys_by_arn, ctx, group)
+        stale = (
+            [_stale_plan(f"EBS snapshot {snap.arn}", snap.created_at, collected_at)]
+            if _is_stale_copy(snap.created_at, collected_at)
+            else []
+        )
+        return (
+            _ebs_snapshot_plans(es, idx, ctx, group, collected_at, min_lock_days)
+            + stale
+            + _key_plans(snap.kms_key_arn, keys_by_arn, ctx, group)
+        )
     if kind_tag == "backup_rp":
         vault, rp = payload  # type: ignore[misc]
-        return _recovery_point_plans(
-            rp, vault, ctx, group, collected_at, min_lock_days
-        ) + _key_plans(rp.kms_key_arn, keys_by_arn, ctx, group)
+        stale = (
+            [_stale_plan(f"Recovery point {rp.arn} in vault {vault.name}", rp.created_at, collected_at)]
+            if _is_stale_copy(rp.created_at, collected_at)
+            else []
+        )
+        return (
+            _recovery_point_plans(rp, vault, ctx, group, collected_at, min_lock_days)
+            + stale
+            + _key_plans(rp.kms_key_arn, keys_by_arn, ctx, group)
+        )
     return []
 
 
@@ -1269,18 +1423,7 @@ def analyze(
         if p.arn in reach
     }
 
-    hypo_actors: list[tuple[Principal, bool, bool]] = [
-        (synthetic_admin(a.account_id), False, True) for a in snapshot.accounts
-    ]
-    ctx = _EngineCtx(snapshot, evaluator, reach, hypo_actors)
-
-    hypo_reach_map: dict[_ActorKey, Access] = {
-        (p.arn, False, True): Access.YES for p, _, _ in hypo_actors
-    }
-    hypo_group = _ReachGroup(
-        reach_map=hypo_reach_map,
-        ordered_keys=tuple(hypo_reach_map.keys()),
-    )
+    ctx = _EngineCtx(snapshot, evaluator, reach)
 
     # Group credentials whose footholds are identical apart from path (steps).
     cred_groups: dict[frozenset[tuple[_ActorKey, Access]], list[str]] = {}
@@ -1292,7 +1435,13 @@ def analyze(
         fh_map: dict[_ActorKey, Foothold] = {}
         ordered: list[_ActorKey] = []
         for fh in footholds:
-            akey: _ActorKey = (fh.principal.arn, fh.elevated, fh.ignore_scps)
+            akey: _ActorKey = (
+                fh.principal.arn,
+                fh.elevated,
+                fh.ignore_scps,
+                fh.denies_removed,
+                fh.boundary_removed,
+            )
             if akey not in rmap or fh.access > rmap[akey]:
                 rmap[akey] = fh.access
                 fh_map[akey] = fh
@@ -1320,14 +1469,20 @@ def analyze(
             l_reach = compute_reach(
                 snapshot, evaluator, ignore_scps_accounts=missing_mgmt_accts
             )
-            l_ctx = _EngineCtx(snapshot, evaluator, l_reach, [])
+            l_ctx = _EngineCtx(snapshot, evaluator, l_reach)
             seen_sigs: set[frozenset[tuple[_ActorKey, Access]]] = set()
             out_groups: list[_ReachGroup] = []
             for fhs in l_reach.values():
                 rmap: dict[_ActorKey, Access] = {}
                 ordered: list[_ActorKey] = []
                 for fh in fhs:
-                    akey: _ActorKey = (fh.principal.arn, fh.elevated, fh.ignore_scps)
+                    akey: _ActorKey = (
+                        fh.principal.arn,
+                        fh.elevated,
+                        fh.ignore_scps,
+                        fh.denies_removed,
+                        fh.boundary_removed,
+                    )
                     if akey not in rmap or fh.access > rmap[akey]:
                         rmap[akey] = fh.access
                         ordered.append(akey)
@@ -1407,9 +1562,13 @@ def analyze(
             elif isinstance(store, RdsStore):
                 copies.append(live_copy)
                 copy_entries.append((live_copy, ("rds_live", store)))
-                if store.automated_backup_days > 0:
+                if store.automated_backup_days > 0 and not (
+                    store.automated_backup_arn and store.automated_backup_arn in rp_arns
+                ):
+                    auto_id = store.automated_backup_arn or f"{store.arn}#automated"
+                    seen_copy_ids.add(auto_id)
                     auto_copy = Copy(
-                        id=store.automated_backup_arn or f"{store.arn}#automated",
+                        id=auto_id,
                         kind="rds_automated",
                         label=f"RDS automated backups ({store.automated_backup_days}d)",
                         created_at=None,
@@ -1418,7 +1577,7 @@ def analyze(
                     copies.append(auto_copy)
                     copy_entries.append((auto_copy, ("rds_auto", store)))
                 for idx, snap in enumerate(store.snapshots):
-                    if ":snapshot:rds:" in snap.arn or snap.arn in seen_copy_ids:
+                    if ":snapshot:rds:" in snap.arn or snap.arn in rp_arns or snap.arn in seen_copy_ids:
                         continue
                     seen_copy_ids.add(snap.arn)
                     snap_copy = Copy(
@@ -1445,7 +1604,7 @@ def analyze(
                     copies.append(pitr_copy)
                     copy_entries.append((pitr_copy, ("ddb_pitr", store)))
                 for idx, bak in enumerate(store.backups):
-                    if bak.arn in seen_copy_ids:
+                    if bak.arn in rp_arns or bak.arn in seen_copy_ids:
                         continue
                     seen_copy_ids.add(bak.arn)
                     bak_copy = Copy(
@@ -1570,31 +1729,20 @@ def analyze(
 
             no_backup = not any(c.verified and c.kind != "live" for c in copies)
 
-            # Immutability: copy must withstand a hypothetical allow-everything principal with no SCP.
-            survivors: list[Copy] = []
-            for copy_obj, spec in copy_entries:
-                if not (copy_obj.verified and copy_obj.kind != "live"):
-                    continue
-                hypo_plans = _copy_plans(
-                    spec, ctx, hypo_group, keys_by_arn, collected_at, min_lock_days
-                )
-                hypo_eventual = max((p.access for p in hypo_plans), default=Access.NO)
-                if hypo_eventual == Access.NO:
-                    survivors.append(copy_obj)
+            # Immutability: decided structurally from locks alone and never from policies.
+            survivors: list[Copy] = [
+                copy_obj
+                for copy_obj, spec in copy_entries
+                if copy_obj.verified
+                and copy_obj.kind != "live"
+                and _is_copy_immutable(spec, keys_by_arn, collected_at, min_lock_days)
+            ]
 
             verdict = _verdict_from_access(store_fast, store_eventual)
 
             basis: str | None = None
             if verdict == "survives":
                 basis = "immutable" if survivors else "permissions"
-
-            if survivors and all(c.created_at is not None for c in survivors):
-                newest = max(c.created_at for c in survivors if c.created_at is not None)
-                age = collected_at - newest
-                if age > timedelta(days=35):
-                    notes.append(
-                        f"Newest surviving recovery date is {age.days} days old (> 35 days)"
-                    )
 
             # Note if verdict depends on an SCP and the management account is missing.
             missing_rel = sorted(relevant_accounts & missing_mgmt_accts)

@@ -401,6 +401,18 @@ class _CompiledDoc:
         return svc_stmts + self.wildcard_stmts
 
 
+def policy_has_nontrivial_deny(doc: dict[str, Any]) -> bool:
+    """Return True if doc has any Deny statement without a trivially avoidable condition."""
+    for stmt in statements_of(doc):
+        if stmt.get("Effect") != "Deny":
+            continue
+        raw_cond = stmt.get("Condition")
+        if raw_cond and _is_trivial_condition(raw_cond, "Deny"):
+            continue
+        return True
+    return False
+
+
 def _compile_doc(doc: dict[str, Any]) -> _CompiledDoc:
     by_service_lists: dict[str, list[_CompiledStmt]] = {}
     wildcard_list: list[_CompiledStmt] = []
@@ -723,9 +735,13 @@ class Evaluator:
         resource: Resource,
         elevated: bool,
         ignore_scps: bool,
+        denies_removed: bool = False,
+        boundary_removed: bool = False,
     ) -> Access:
         action_lower = action.lower()
-        if principal.account_id != resource.account_id and action_lower in _SAME_ACCOUNT_ONLY_KMS:
+        if principal.account_id != resource.account_id and (
+            action_lower in _SAME_ACCOUNT_ONLY_KMS or resource.kind == "vault"
+        ):
             return Access.NO
 
         service_lower = action_lower.split(":", 1)[0] if ":" in action_lower else ""
@@ -742,6 +758,9 @@ class Evaluator:
         )
         if elevated:
             id_flags.uncond_allow = True
+        if denies_removed:
+            id_flags.uncond_deny = False
+            id_flags.cond_deny = False
 
         boundary_flags = (
             self._eval_identity_docs(
@@ -752,7 +771,7 @@ class Evaluator:
                 principal,
                 any_resource=any_res,
             )
-            if principal.boundary is not None
+            if (principal.boundary is not None and not boundary_removed)
             else _Flags(uncond_allow=True)
         )
 
@@ -807,8 +826,8 @@ class Evaluator:
         if principal.account_id == resource.account_id:
             if resource.kind == "kms":
                 if resource.policy is None:
-                    # Unreadable KMS key policies are assumed to delegate to account root.
-                    allow = id_side
+                    # Unknown KMS key policy: could allow directly within SCP limits.
+                    allow = max(id_side, min(Access.MAYBE, scp_allow))
                 else:
                     direct_grant = min(res_direct.allow_level, scp_allow)
                     deleg_grant = min(id_side, res_deleg.allow_level)
@@ -839,6 +858,8 @@ class Evaluator:
         resource: Resource,
         elevated: bool = False,
         ignore_scps: bool = False,
+        denies_removed: bool = False,
+        boundary_removed: bool = False,
     ) -> Access:
         """Compute Access for principal performing action on resource."""
         key = (
@@ -851,11 +872,21 @@ class Evaluator:
             id(resource.policy),
             elevated,
             ignore_scps,
+            denies_removed,
+            boundary_removed,
         )
         cached = self._cache.get(key)
         if cached is not None:
             return cached[2]
 
-        result = self._raw_access(principal, action, resource, elevated, ignore_scps)
+        result = self._raw_access(
+            principal,
+            action,
+            resource,
+            elevated,
+            ignore_scps,
+            denies_removed,
+            boundary_removed,
+        )
         self._cache[key] = (principal, resource.policy, result)
         return result

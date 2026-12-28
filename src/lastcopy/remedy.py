@@ -153,6 +153,7 @@ def _clone_snapshot_for_trial(snap: Snapshot) -> Snapshot:
         schema_version=snap.schema_version,
         collected_at=snap.collected_at,
         warnings=list(snap.warnings),
+        regions=list(snap.regions),
         accounts=cloned_accounts,
     )
 
@@ -255,6 +256,7 @@ def _apply_scp_deny_kms(snap: Snapshot, account_id: str) -> None:
                 "Action": [
                     "kms:ScheduleKeyDeletion",
                     "kms:DeleteImportedKeyMaterial",
+                    "organizations:LeaveOrganization",
                 ],
                 "Resource": "*",
             },
@@ -393,6 +395,7 @@ def _build_candidates(
                         "Action": [
                             "kms:ScheduleKeyDeletion",
                             "kms:DeleteImportedKeyMaterial",
+                            "organizations:LeaveOrganization",
                         ],
                         "Resource": "*",
                     },

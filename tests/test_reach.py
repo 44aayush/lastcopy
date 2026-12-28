@@ -6,7 +6,7 @@ import time
 
 from lastcopy.iam import Access, Evaluator, Resource
 from lastcopy.model import parse_snapshot
-from lastcopy.reach import compute_reach, synthetic_admin
+from lastcopy.reach import compute_reach, is_synthetic_admin, synthetic_admin
 from tests.builders import (
     ACCT1,
     ACCT2,
@@ -452,11 +452,13 @@ def test_group_set_default_version_and_add_user_to_group_elevation() -> None:
     assert _fh_map(reach, u_add_grp["arn"])[(u_add_grp["arn"], True)].access == Access.MAYBE
 
 
-def test_synthetic_admin_never_starting_and_reachable_via_create_or_free_self() -> None:
+def test_synthetic_admin_never_starting_and_non_arn_identity() -> None:
     syn = synthetic_admin(ACCT1)
-    assert syn.arn == f"arn:aws:iam::{ACCT1}:user/lastcopy-synthetic-admin"
+    assert not syn.arn.startswith("arn:")
     assert syn.name == f"new admin in {ACCT1}"
+    assert is_synthetic_admin(syn)
 
+    real_spoof = user_dict("lastcopy-synthetic-admin", ACCT1)
     u_create = user_dict(
         "creator",
         ACCT1,
@@ -483,11 +485,16 @@ def test_synthetic_admin_never_starting_and_reachable_via_create_or_free_self() 
         ],
         boundary=policy_doc(stmt("Allow", "iam:*", "*")),
     )
-    snap = parse_snapshot(snapshot_dict(account_dict(ACCT1, principals=[u_create, u_free])))
+    snap = parse_snapshot(snapshot_dict(account_dict(ACCT1, principals=[real_spoof, u_create, u_free])))
     reach = compute_reach(snap, Evaluator(snap))
     assert syn.arn not in reach
+    assert not is_synthetic_admin(next(p for p in snap.accounts[0].principals if p.name == "lastcopy-synthetic-admin"))
     assert _fh_map(reach, u_create["arn"])[(syn.arn, False)].access == Access.YES
     assert _fh_map(reach, u_free["arn"])[(syn.arn, False)].access == Access.YES
+    # Real user named lastcopy-synthetic-admin has no special rights and gains nothing from synthetic_admin.
+    assert [fh for fh in reach[real_spoof["arn"]] if fh.access == Access.YES] == [
+        next(fh for fh in reach[real_spoof["arn"]] if fh.principal.arn == real_spoof["arn"])
+    ]
 
 
 def test_lift_scps_through_management_account() -> None:
@@ -522,3 +529,73 @@ def test_lift_scps_through_management_account() -> None:
     fh = fhs[(r_member["arn"], False, True)]
     assert fh.access == Access.YES
     assert any("lifts SCPs" in s for s in fh.steps)
+
+
+def test_pass_role_scheduler_and_events_keep_starting_exclusion() -> None:
+    r_sched = role_dict("sched-exec", ACCT1, trust=trust_service("scheduler.amazonaws.com"))
+    r_events = role_dict("events-exec", ACCT1, trust=trust_service("events.amazonaws.com"))
+    u_sched = user_dict(
+        "u-sched",
+        ACCT1,
+        policies=[inline_policy("p", stmt("Allow", ["iam:PassRole", "scheduler:CreateSchedule"], "*"))],
+    )
+    u_events = user_dict(
+        "u-events",
+        ACCT1,
+        policies=[
+            inline_policy("p", stmt("Allow", ["iam:PassRole", "events:PutRule", "events:PutTargets"], "*"))
+        ],
+    )
+    snap = parse_snapshot(
+        snapshot_dict(account_dict(ACCT1, principals=[r_sched, r_events, u_sched, u_events]))
+    )
+    reach = compute_reach(snap, Evaluator(snap))
+    assert r_sched["arn"] not in reach
+    assert r_events["arn"] not in reach
+    assert _fh_map(reach, u_sched["arn"])[(r_sched["arn"], False)].access == Access.YES
+    assert _fh_map(reach, u_events["arn"])[(r_events["arn"], False)].access == Access.YES
+
+
+def test_create_login_profile_and_add_user_plus_put_group_policy_full_strength() -> None:
+    u_login = user_dict(
+        "login-maker",
+        ACCT1,
+        policies=[
+            inline_policy(
+                "p",
+                stmt("Allow", ["iam:CreateUser", "iam:PutUserPolicy", "iam:CreateLoginProfile"], "*"),
+            )
+        ],
+    )
+    u_grp_combo = user_dict(
+        "grp-combo",
+        ACCT1,
+        groups=[],
+        policies=[
+            inline_policy("p", stmt("Allow", ["iam:AddUserToGroup", "iam:PutGroupPolicy"], "*"))
+        ],
+    )
+    snap = parse_snapshot(snapshot_dict(account_dict(ACCT1, principals=[u_login, u_grp_combo])))
+    reach = compute_reach(snap, Evaluator(snap))
+    syn = synthetic_admin(ACCT1)
+    assert _fh_map(reach, u_login["arn"])[(syn.arn, False)].access == Access.YES
+    assert _fh_map(reach, u_grp_combo["arn"])[(u_grp_combo["arn"], True)].access == Access.YES
+
+
+def test_leave_organization_lifts_member_scps_at_maybe() -> None:
+    u = user_dict(
+        "leaver",
+        ACCT1,
+        policies=[inline_policy("p", stmt("Allow", "*", "*"))],
+    )
+    scp = [[policy_doc(stmt("Allow", "*", "*"), stmt("Deny", "s3:*", "*"))]]
+    snap = parse_snapshot(
+        snapshot_dict(
+            account_dict(ACCT1, org_member=True, management_account_id="333333333333", scps=scp, principals=[u])
+        )
+    )
+    reach = compute_reach(snap, Evaluator(snap))
+    fhs = _fh_full_map(reach, u["arn"])
+    assert (u["arn"], False, True) in fhs
+    assert fhs[(u["arn"], False, True)].access == Access.MAYBE
+    assert any("LeaveOrganization" in s for s in fhs[(u["arn"], False, True)].steps)

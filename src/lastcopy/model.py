@@ -40,6 +40,7 @@ class Principal:
     policies: list[Policy] = field(default_factory=list)
     groups: list[str] | None = None
     boundary: dict[str, Any] | None = None
+    boundary_arn: str | None = None
     trust: dict[str, Any] | None = None
     access_keys: int = 0
     console_password: bool = False
@@ -161,6 +162,7 @@ class DynamoStore:
     kms_key_arn: str | None = None
     deletion_protection: bool = False
     pitr: bool = False
+    pitr_days: int = 1
     policy: dict[str, Any] | None = None
     backups: list[DynamoBackup] = field(default_factory=list)
     type: str = "dynamodb"
@@ -221,6 +223,7 @@ class Snapshot:
     schema_version: int
     collected_at: datetime
     warnings: list[str] = field(default_factory=list)
+    regions: list[str] = field(default_factory=list)
     accounts: list[Account] = field(default_factory=list)
 
 
@@ -442,6 +445,7 @@ def _parse_principal(raw: Any, path: str, account_id: str) -> Principal:
         groups_list = _req_list(groups_raw, f"{path}.groups")
         groups = [_req_arn(g, f"{path}.groups[{i}]") for i, g in enumerate(groups_list)]
     boundary = _opt_policy_doc(d.get("boundary"), f"{path}.boundary")
+    boundary_arn = _opt_arn(d.get("boundary_arn"), f"{path}.boundary_arn")
     trust = _opt_policy_doc(d.get("trust"), f"{path}.trust")
     access_keys = _req_int(d.get("access_keys", 0), f"{path}.access_keys")
     if access_keys < 0:
@@ -456,6 +460,7 @@ def _parse_principal(raw: Any, path: str, account_id: str) -> Principal:
         policies=policies,
         groups=groups,
         boundary=boundary,
+        boundary_arn=boundary_arn,
         trust=trust,
         access_keys=access_keys,
         console_password=console_password,
@@ -476,7 +481,7 @@ def _parse_key(raw: Any, path: str, account_id: str) -> Key:
 
 def _parse_recovery_point(raw: Any, path: str) -> RecoveryPoint:
     d = _req_dict(raw, path)
-    arn = _req_arn(d.get("arn"), f"{path}.arn")
+    arn = _canonical_snapshot_arn(_req_arn(d.get("arn"), f"{path}.arn"))
     resource_arn = _req_arn(d.get("resource_arn"), f"{path}.resource_arn")
     created_at = _req_datetime(d.get("created_at"), f"{path}.created_at")
     delete_at = _opt_datetime(d.get("delete_at"), f"{path}.delete_at")
@@ -596,6 +601,9 @@ def _parse_dynamodb_store(
 ) -> DynamoStore:
     deletion_protection = _req_bool(d.get("deletion_protection", False), f"{path}.deletion_protection")
     pitr = _req_bool(d.get("pitr", False), f"{path}.pitr")
+    pitr_days = _req_int(d.get("pitr_days", 1), f"{path}.pitr_days")
+    if pitr_days < 0:
+        raise SnapshotError(f"{path}.pitr_days: must be >= 0")
     policy = _opt_policy_doc(d.get("policy"), f"{path}.policy")
     baks_raw = _req_list(d.get("backups", []), f"{path}.backups")
     backups: list[DynamoBackup] = []
@@ -615,9 +623,22 @@ def _parse_dynamodb_store(
         kms_key_arn=kms,
         deletion_protection=deletion_protection,
         pitr=pitr,
+        pitr_days=pitr_days,
         policy=policy,
         backups=backups,
     )
+
+
+def _canonical_snapshot_arn(arn: str) -> str:
+    """Blank the account field of an EBS snapshot ARN, as AWS writes it.
+
+    Policies use `arn:aws:ec2:*::snapshot/*`; an ARN with an account id would never match
+    them, and a snapshot someone can delete would look safe.
+    """
+    parts = arn.split(":", 5)
+    if len(parts) == 6 and parts[2] == "ec2" and parts[5].startswith("snapshot/"):
+        parts[4] = ""
+    return ":".join(parts)
 
 
 def _parse_ebs_store(d: dict[str, Any], path: str, arn: str, name: str, account_id: str, kms: str | None) -> EbsStore:
@@ -638,7 +659,7 @@ def _parse_ebs_store(d: dict[str, Any], path: str, arn: str, name: str, account_
             lock = EbsSnapshotLock(mode=mode, expires_at=expires_at)
         snapshots.append(
             EbsSnapshot(
-                arn=_req_arn(sd.get("arn"), f"{sp}.arn"),
+                arn=_canonical_snapshot_arn(_req_arn(sd.get("arn"), f"{sp}.arn")),
                 created_at=_req_datetime(sd.get("created_at"), f"{sp}.created_at"),
                 kms_key_arn=_opt_arn(sd.get("kms_key_arn"), f"{sp}.kms_key_arn", allow_unknown_key=True),
                 lock=lock,
@@ -737,6 +758,8 @@ def parse_snapshot(data: dict[str, Any]) -> Snapshot:
     collected_at = _req_datetime(d.get("collected_at"), "collected_at")
     warnings_raw = _req_list(d.get("warnings", []), "warnings")
     warnings = [_req_str(w, f"warnings[{i}]", allow_empty=True) for i, w in enumerate(warnings_raw)]
+    regions_raw = _req_list(d.get("regions", []), "regions")
+    regions = [_req_str(r, f"regions[{i}]") for i, r in enumerate(regions_raw)]
     if "accounts" not in d:
         raise SnapshotError("accounts: missing required field")
     accounts_raw = _req_list(d["accounts"], "accounts")
@@ -754,6 +777,7 @@ def parse_snapshot(data: dict[str, Any]) -> Snapshot:
         schema_version=version,
         collected_at=collected_at,
         warnings=warnings,
+        regions=regions,
         accounts=accounts,
     )
 
@@ -765,10 +789,16 @@ def merge_snapshots(snapshots: list[Snapshot]) -> Snapshot:
     seen_accounts: set[str] = set()
     accounts: list[Account] = []
     warnings: list[str] = []
+    regions: list[str] = []
+    seen_regions: set[str] = set()
     for snap in snapshots:
         if snap.schema_version != 1:
             raise SnapshotError(f"merge_snapshots: unsupported schema_version {snap.schema_version!r}")
         warnings.extend(snap.warnings)
+        for reg in snap.regions:
+            if reg not in seen_regions:
+                seen_regions.add(reg)
+                regions.append(reg)
         for acct in snap.accounts:
             if acct.account_id in seen_accounts:
                 raise SnapshotError(f"merge_snapshots: duplicate account_id {acct.account_id!r}")
@@ -779,5 +809,6 @@ def merge_snapshots(snapshots: list[Snapshot]) -> Snapshot:
         schema_version=1,
         collected_at=collected_at,
         warnings=warnings,
+        regions=regions,
         accounts=accounts,
     )

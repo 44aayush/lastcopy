@@ -53,6 +53,7 @@ def user_dict(
     policies: list[dict[str, Any]] | None = None,
     groups: list[str] | None = None,
     boundary: dict[str, Any] | None = None,
+    boundary_arn: str | None = None,
     access_keys: int = 1,
     console_password: bool = False,
     mfa: bool | None = None,
@@ -64,6 +65,7 @@ def user_dict(
         "policies": policies or [],
         "groups": groups,
         "boundary": boundary,
+        "boundary_arn": boundary_arn,
         "trust": None,
         "access_keys": access_keys,
         "console_password": console_password,
@@ -77,6 +79,7 @@ def role_dict(
     *,
     policies: list[dict[str, Any]] | None = None,
     boundary: dict[str, Any] | None = None,
+    boundary_arn: str | None = None,
     trust: dict[str, Any] | None = None,
     arn: str | None = None,
 ) -> dict[str, Any]:
@@ -86,6 +89,7 @@ def role_dict(
         "name": name,
         "policies": policies or [],
         "boundary": boundary,
+        "boundary_arn": boundary_arn,
         "trust": trust,
         "access_keys": 0,
         "console_password": False,
@@ -199,12 +203,13 @@ def dynamo_dict(
     *,
     deletion_protection: bool = False,
     pitr: bool = False,
+    pitr_days: int | None = 35,
     policy: dict[str, Any] | None = None,
     backups: list[dict[str, Any]] | None = None,
     kms_key_arn: str | None = None,
     arn: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    out: dict[str, Any] = {
         "type": "dynamodb",
         "arn": arn or f"arn:aws:dynamodb:us-east-1:{account_id}:table/{name}",
         "name": name,
@@ -214,6 +219,9 @@ def dynamo_dict(
         "policy": policy,
         "backups": backups or [],
     }
+    if pitr_days is not None:
+        out["pitr_days"] = pitr_days
+    return out
 
 
 def ebs_dict(
@@ -302,11 +310,13 @@ def snapshot_dict(
     *accounts: dict[str, Any],
     collected_at: str = NOW,
     warnings: list[str] | None = None,
+    regions: list[str] | None = None,
     schema_version: int = 1,
 ) -> dict[str, Any]:
     return {
         "schema_version": schema_version,
         "collected_at": collected_at,
         "warnings": warnings or [],
+        "regions": regions if regions is not None else [],
         "accounts": list(accounts),
     }

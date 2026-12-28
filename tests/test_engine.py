@@ -23,6 +23,7 @@ from tests.builders import (
     snapshot_dict,
     stmt,
     trust_account,
+    trust_principal,
     trust_service,
     user_dict,
     vault_dict,
@@ -470,10 +471,10 @@ def test_unlocked_snapshot_with_readonly_survives_by_permissions_not_immutable()
     assert res.stores[0].survivors == []
 
 
-def test_stale_survivor_note_and_analysis_counts() -> None:
-    old_snap = {
-        "arn": f"arn:aws:ec2:us-east-1:{ACCT1}:snapshot/old",
-        "created_at": "2026-10-01T00:00:00Z",  # > 35 days before 2026-12-28
+def test_analysis_counts_and_delayed_store() -> None:
+    fresh_snap = {
+        "arn": f"arn:aws:ec2:us-east-1::snapshot/fresh",
+        "created_at": "2026-12-20T00:00:00Z",
         "lock": {"mode": "compliance", "expires_at": "2027-06-01T00:00:00Z"},
     }
     snap = parse_snapshot(
@@ -495,7 +496,7 @@ def test_stale_survivor_note_and_analysis_counts() -> None:
                         },
                         kms_key_arn=f"arn:aws:kms:us-east-1:{ACCT1}:key/k-cust",
                     ),
-                    ebs_dict("survives-vol", snapshots=[old_snap]),
+                    ebs_dict("survives-vol", snapshots=[fresh_snap]),
                 ],
             )
         )
@@ -504,7 +505,7 @@ def test_stale_survivor_note_and_analysis_counts() -> None:
     assert res.counts() == {"erasable": 1, "conditional": 1, "delayed": 1, "survives": 1}
     surv_res = res.stores[3]
     assert surv_res.verdict == "survives"
-    assert any("35 days" in n for n in surv_res.notes)
+    assert surv_res.basis == "immutable"
 
 
 # --- Security review regression tests ---
@@ -717,12 +718,13 @@ def test_management_account_admin_detaching_member_scp_not_survives() -> None:
 
 
 def test_ebs_snapshot_listed_twice_and_matching_rp_deduplicated() -> None:
-    snap_arn = f"arn:aws:ec2:us-east-1:{ACCT1}:snapshot/snap-1"
+    snap_arn = "arn:aws:ec2:us-east-1::snapshot/snap-1"
     vol = ebs_dict(
         "vol",
         snapshots=[
             {"arn": snap_arn, "created_at": "2026-12-20T00:00:00Z"},
-            {"arn": snap_arn, "created_at": "2026-12-20T00:00:00Z"},
+            # The same snapshot with an account id in its ARN is not a second copy.
+            {"arn": f"arn:aws:ec2:us-east-1:{ACCT1}:snapshot/snap-1", "created_at": "2026-12-20T00:00:00Z"},
         ],
     )
     res_dup = _analyze_one(vol)
@@ -942,7 +944,8 @@ def test_scp_dependent_verdict_note_when_management_account_missing() -> None:
         s3_dict("bkt"),
         org_member=True,
         management_account_id="333333333333",
-        scps=[[policy_doc(stmt("Allow", "*", "*"), stmt("Deny", "s3:*", "*"))]],
+        # LeaveOrganization is denied too, or the admin could shed the SCP by leaving.
+        scps=[[policy_doc(stmt("Allow", "*", "*"), stmt("Deny", ["s3:*", "organizations:LeaveOrganization"], "*"))]],
     )
     assert res.stores[0].verdict == "survives"
     assert any("333333333333" in n for n in res.stores[0].notes)
@@ -993,3 +996,470 @@ def test_performance_120_all_admins_30_rds_5_rps() -> None:
     elapsed = time.monotonic() - t0
     assert len(res.stores) == 30
     assert elapsed < 15.0
+
+
+# --- Task 6 security review regression tests ---
+
+
+def test_structural_immutability_policies_and_cmk_always_give_permissions_basis() -> None:
+    ro = _readonly()
+
+    # 1. Unlocked vault with Deny backup:* NotPrincipal bkadmin (non-surviving backup operator not present / readonly only)
+    bkadmin_arn = f"arn:aws:iam::{ACCT1}:role/bkadmin"
+    store1 = rds_dict("db1")
+    v_not_princ = vault_dict(
+        "v-np",
+        locked=False,
+        policy=policy_doc(
+            stmt("Deny", "backup:*", "*", not_principal={"AWS": bkadmin_arn}),
+        ),
+        recovery_points=[rp_dict("rp1", store1["arn"], delete_at="2027-06-01T00:00:00Z")],
+    )
+    r1 = _analyze_one(store1, principals=[ro], vaults=[v_not_princ])
+    assert r1.stores[0].verdict == "survives"
+    assert r1.stores[0].basis == "permissions"
+
+    # 2. Unlocked vault denying everyone
+    store2 = rds_dict("db2")
+    v_deny_all = vault_dict(
+        "v-deny",
+        locked=False,
+        policy=policy_doc(stmt("Deny", "backup:*", "*", principal="*")),
+        recovery_points=[rp_dict("rp2", store2["arn"], delete_at="2027-06-01T00:00:00Z")],
+    )
+    r2 = _analyze_one(store2, principals=[ro], vaults=[v_deny_all])
+    assert r2.stores[0].verdict == "survives"
+    assert r2.stores[0].basis == "permissions"
+
+    # 3. Unlocked replica with deny-everyone bucket policy
+    rep_bkt = s3_dict(
+        "rep-bkt",
+        versioning="Enabled",
+        policy=policy_doc(stmt("Deny", "s3:*", "*", principal="*")),
+    )
+    src_bkt = s3_dict("src-bkt", replicates_to=[{"arn": rep_bkt["arn"], "complete": True}])
+    snap3 = parse_snapshot(
+        snapshot_dict(
+            account_dict(ACCT1, principals=[ro], stores=[src_bkt]),
+            account_dict(ACCT2, "dr", principals=[_readonly(ACCT2)], stores=[rep_bkt]),
+        )
+    )
+    r3 = analyze(snap3, only={src_bkt["arn"]})
+    assert r3.stores[0].verdict == "survives"
+    assert r3.stores[0].basis == "permissions"
+
+    # 4. Compliance-locked vault with CMK naming only keyadmin
+    keyadmin_arn = f"arn:aws:iam::{ACCT1}:role/keyadmin"
+    cmk = key_dict(
+        "cmk-strict",
+        manager="CUSTOMER",
+        origin="AWS_KMS",
+        policy=policy_doc(stmt("Allow", "kms:*", "*", principal={"AWS": keyadmin_arn})),
+    )
+    store4 = rds_dict("db4", kms_key_arn=cmk["arn"])
+    v_locked_cmk = vault_dict(
+        "v-locked-cmk",
+        locked=True,
+        lock_date="2026-12-01T00:00:00Z",
+        recovery_points=[
+            rp_dict(
+                "rp4",
+                store4["arn"],
+                created_at="2026-12-27T00:00:00Z",
+                delete_at="2027-06-01T00:00:00Z",
+                kms_key_arn=cmk["arn"],
+            )
+        ],
+    )
+    r4 = _analyze_one(store4, principals=[ro], keys=[cmk], vaults=[v_locked_cmk])
+    assert r4.stores[0].verdict == "survives"
+    assert r4.stores[0].basis == "permissions"
+
+
+def test_permission_flags_boundary_removal_and_deny_removal() -> None:
+    pb_arn = f"arn:aws:iam::{ACCT1}:policy/StrictBoundary"
+
+    # 1. Allow * with boundary permitting iam:DeleteUserPermissionsBoundary -> erasable
+    u_del_bnd = user_dict(
+        "del-bnd",
+        ACCT1,
+        policies=[inline_policy("p", stmt("Allow", "*", "*"))],
+        boundary=policy_doc(stmt("Allow", "iam:DeleteUserPermissionsBoundary", "*")),
+        boundary_arn=pb_arn,
+    )
+    assert _analyze_one(s3_dict("b1"), principals=[u_del_bnd]).stores[0].verdict == "erasable"
+
+    # 2. Allow * with boundary permitting iam:CreatePolicyVersion on boundary_arn -> erasable
+    u_cpv_bnd = user_dict(
+        "cpv-bnd",
+        ACCT1,
+        policies=[inline_policy("p", stmt("Allow", "*", "*"))],
+        boundary=policy_doc(stmt("Allow", "iam:CreatePolicyVersion", pb_arn)),
+        boundary_arn=pb_arn,
+    )
+    assert _analyze_one(s3_dict("b2"), principals=[u_cpv_bnd]).stores[0].verdict == "erasable"
+
+    # 3. rds:* + iam:DetachUserPolicy + iam:DeleteUserPolicy with Deny on rds:DeleteDBSnapshot -> erasable
+    u_deny_snap = user_dict(
+        "deny-snap",
+        ACCT1,
+        groups=[],
+        policies=[
+            inline_policy(
+                "p",
+                stmt("Allow", ["rds:*", "iam:DetachUserPolicy", "iam:DeleteUserPolicy"], "*"),
+                stmt("Deny", "rds:DeleteDBSnapshot", "*"),
+            )
+        ],
+    )
+    rds_store = rds_dict(
+        "db-snap",
+        snapshots=[{"arn": f"arn:aws:rds:us-east-1:{ACCT1}:snapshot:s1", "created_at": "2026-12-27T00:00:00Z"}],
+    )
+    assert _analyze_one(rds_store, principals=[u_deny_snap]).stores[0].verdict == "erasable"
+
+    # 4. Admin in ACCT1 stripping boundary of role Y, the only role ACCT2 trusts -> ACCT2 store erasable
+    u_adm1 = user_dict(
+        "adm1",
+        ACCT1,
+        policies=[inline_policy("a", stmt("Allow", ["iam:DeleteRolePermissionsBoundary", "sts:AssumeRole"], "*"))],
+    )
+    role_y = role_dict(
+        "role-y",
+        ACCT1,
+        trust=trust_account(ACCT1),
+        policies=[inline_policy("all", stmt("Allow", "*", "*"))],
+        boundary=policy_doc(stmt("Allow", "ec2:Describe*", "*")),
+        boundary_arn=pb_arn,
+    )
+    role_acct2 = role_dict(
+        "acct2-target",
+        ACCT2,
+        trust=trust_principal(role_y["arn"]),
+        policies=[inline_policy("all2", stmt("Allow", "s3:*", "*"))],
+    )
+    snap_cross = parse_snapshot(
+        snapshot_dict(
+            account_dict(ACCT1, principals=[u_adm1, role_y]),
+            account_dict(ACCT2, "second", principals=[role_acct2], stores=[s3_dict("bkt-acct2")]),
+        )
+    )
+    assert analyze(snap_cross).stores[0].verdict == "erasable"
+
+
+def test_dynamodb_pitr_sliding_window_fast_and_slow() -> None:
+    u_items = user_dict(
+        "item-wiper",
+        ACCT1,
+        policies=[inline_policy("p", stmt("Allow", "dynamodb:DeleteItem", "*"))],
+    )
+    assert _analyze_one(dynamo_dict("t1", pitr=True, pitr_days=1), principals=[u_items]).stores[0].verdict == "erasable"
+    assert _analyze_one(dynamo_dict("t-miss", pitr=True, pitr_days=None), principals=[u_items]).stores[0].verdict == "erasable"
+    assert _analyze_one(dynamo_dict("t7", pitr=True, pitr_days=7), principals=[u_items], min_lock_days=14).stores[0].verdict == "delayed"
+    assert _analyze_one(dynamo_dict("t35", pitr=True, pitr_days=35), principals=[u_items]).stores[0].verdict == "survives"
+
+
+def test_rds_and_dynamodb_copies_deduplicated_against_recovery_points() -> None:
+    rds_snap_arn = f"arn:aws:rds:us-east-1:{ACCT1}:snapshot:rds-s1"
+    rds_auto_arn = f"arn:aws:rds:us-east-1:{ACCT1}:auto-backup:ab1"
+    ddb_bak_arn = f"arn:aws:dynamodb:us-east-1:{ACCT1}:table/t1/backup/bak1"
+
+    db = rds_dict(
+        "db1",
+        automated_backup_days=7,
+        automated_backup_arn=rds_auto_arn,
+        snapshots=[{"arn": rds_snap_arn, "created_at": "2026-12-27T00:00:00Z"}],
+    )
+    tbl = dynamo_dict(
+        "t1",
+        backups=[{"arn": ddb_bak_arn, "created_at": "2026-12-27T00:00:00Z"}],
+    )
+    locked_v = vault_dict(
+        "locked-v",
+        locked=True,
+        lock_date="2026-12-01T00:00:00Z",
+        recovery_points=[
+            {
+                "arn": rds_snap_arn,
+                "resource_arn": db["arn"],
+                "created_at": "2026-12-27T00:00:00Z",
+                "delete_at": "2027-02-01T00:00:00Z",
+            },
+            {
+                "arn": rds_auto_arn,
+                "resource_arn": db["arn"],
+                "created_at": "2026-12-27T00:00:00Z",
+                "delete_at": "2027-02-01T00:00:00Z",
+            },
+            {
+                "arn": ddb_bak_arn,
+                "resource_arn": tbl["arn"],
+                "created_at": "2026-12-27T00:00:00Z",
+                "delete_at": "2027-02-01T00:00:00Z",
+            },
+        ],
+    )
+    snap = parse_snapshot(
+        snapshot_dict(account_dict(ACCT1, principals=[_admin()], vaults=[locked_v], stores=[db, tbl]))
+    )
+    res = analyze(snap)
+    by_name = {sr.store.name: sr for sr in res.stores}
+    assert by_name["db1"].verdict == "survives"
+    assert by_name["db1"].basis == "immutable"
+    assert [c.kind for c in by_name["db1"].copies] == ["live", "backup_recovery_point", "backup_recovery_point"]
+    assert by_name["t1"].verdict == "survives"
+    assert by_name["t1"].basis == "immutable"
+    assert [c.kind for c in by_name["t1"].copies] == ["live", "backup_recovery_point"]
+
+
+def test_vault_policy_denying_deletion_does_not_explode_runtime() -> None:
+    principals = [
+        user_dict(f"adm-{i}", ACCT1, policies=[inline_policy("a", stmt("Allow", "*", "*"))])
+        for i in range(120)
+    ]
+    stores = [rds_dict(f"db-{i}") for i in range(30)]
+    rps = [rp_dict(f"rp-{i}", stores[i]["arn"]) for i in range(30)]
+
+    snap_plain = parse_snapshot(
+        snapshot_dict(account_dict(ACCT1, principals=principals, vaults=[vault_dict("v1", recovery_points=rps)], stores=stores))
+    )
+    deny_pol = policy_doc(
+        stmt("Deny", "backup:DeleteRecoveryPoint", "*", principal="*"),
+        stmt("Deny", "backup:UpdateRecoveryPointLifecycle", "*", principal="*"),
+    )
+    snap_deny = parse_snapshot(
+        snapshot_dict(
+            account_dict(ACCT1, principals=principals, vaults=[vault_dict("v1", policy=deny_pol, recovery_points=rps)], stores=stores)
+        )
+    )
+
+    t0 = time.monotonic()
+    r_plain = analyze(snap_plain)
+    t_plain = time.monotonic() - t0
+
+    t1 = time.monotonic()
+    r_deny = analyze(snap_deny)
+    t_deny = time.monotonic() - t1
+
+    assert r_plain.counts()["erasable"] == 30
+    assert r_deny.counts()["erasable"] == 30
+    assert t_deny < max(5.0, t_plain * 2.5)
+
+
+def test_ec2_lock_snapshot_governance_lock_erasable() -> None:
+    u = user_dict(
+        "u",
+        ACCT1,
+        policies=[
+            inline_policy(
+                "p",
+                stmt("Allow", ["ec2:DeleteVolume", "ec2:LockSnapshot", "ec2:DeleteSnapshot"], "*"),
+            )
+        ],
+    )
+    vol = ebs_dict(
+        "vol",
+        snapshots=[
+            {
+                "arn": "arn:aws:ec2:us-east-1::snapshot/s-gov",
+                "created_at": "2026-12-27T00:00:00Z",
+                "lock": {"mode": "governance", "expires_at": "2027-03-01T00:00:00Z"},
+            }
+        ],
+    )
+    assert _analyze_one(vol, principals=[u]).stores[0].verdict == "erasable"
+
+
+def test_cross_account_vault_policy_grant_is_no() -> None:
+    db = rds_dict("db1")
+    v = vault_dict(
+        "open-v",
+        locked=False,
+        policy=policy_doc(stmt("Allow", "backup:*", "*", principal={"AWS": ACCT2})),
+        recovery_points=[rp_dict("rp1", db["arn"], delete_at="2027-06-01T00:00:00Z")],
+    )
+    u_foreign = user_dict(
+        "foreign-adm",
+        ACCT2,
+        policies=[inline_policy("a", stmt("Allow", "*", "*"))],
+    )
+    u_db_wiper = user_dict(
+        "wiper",
+        ACCT1,
+        policies=[inline_policy("d", stmt("Allow", "rds:DeleteDBInstance", "*"))],
+    )
+    snap = parse_snapshot(
+        snapshot_dict(
+            account_dict(ACCT1, principals=[u_db_wiper], vaults=[v], stores=[db]),
+            account_dict(ACCT2, "other", principals=[u_foreign]),
+        )
+    )
+    res = analyze(snap)
+    assert res.stores[0].verdict == "survives"
+
+
+def test_stale_compliance_locked_rp_818_days_old_gives_conditional() -> None:
+    db = rds_dict("db1")
+    v = vault_dict(
+        "locked-v",
+        locked=True,
+        lock_date="2024-09-01T00:00:00Z",
+        recovery_points=[
+            rp_dict(
+                "rp-old",
+                db["arn"],
+                created_at="2024-10-01T00:00:00Z",  # 818 days before 2026-12-28
+                delete_at="2027-06-01T00:00:00Z",
+            )
+        ],
+    )
+    res = _analyze_one(db, vaults=[v])
+    assert res.stores[0].verdict == "conditional"
+    rp_cr = next(cr for cr in res.stores[0].threats[0].results if cr.copy.kind == "backup_recovery_point")
+    assert rp_cr.route is not None
+    assert "too old to stand in for today's data" in rp_cr.route.explanation
+
+
+def test_engine_monotonicity_property_150_seeded_estates() -> None:
+    import random
+
+    sev = {"survives": 0, "delayed": 1, "conditional": 2, "erasable": 3}
+    actions_pool = [
+        "*",
+        "s3:*",
+        "s3:DeleteObject",
+        "s3:PutBucketPolicy",
+        "rds:*",
+        "rds:DeleteDBInstance",
+        "rds:ModifyDBInstance",
+        "rds:DeleteDBSnapshot",
+        "dynamodb:*",
+        "dynamodb:DeleteItem",
+        "ec2:DeleteVolume",
+        "backup:DeleteRecoveryPoint",
+        "kms:ScheduleKeyDeletion",
+        "sts:AssumeRole",
+        "iam:PutUserPolicy",
+    ]
+    cond_pool = [None, {"Bool": {"aws:MultiFactorAuthPresent": "true"}}]
+
+    for seed in range(150):
+        rng = random.Random(seed)
+        org_mem = rng.choice([True, False, None])
+        scps = None
+        if org_mem is True:
+            scps = [
+                [
+                    policy_doc(
+                        stmt("Allow", rng.sample(actions_pool, k=rng.randint(2, 6)), "*")
+                        if rng.random() < 0.7
+                        else stmt("Allow", "*", "*")
+                    )
+                ]
+            ]
+
+        principals = []
+        for idx in range(rng.randint(2, 3)):
+            allow_acts = rng.sample(actions_pool, k=rng.randint(1, 5))
+            stmts_list = [stmt("Allow", allow_acts, "*", condition=rng.choice(cond_pool))]
+            if rng.random() < 0.35:
+                stmts_list.append(stmt("Deny", rng.choice(actions_pool), "*", condition=rng.choice(cond_pool)))
+            bnd = policy_doc(stmt("Allow", rng.sample(actions_pool, k=rng.randint(2, 6)), "*")) if rng.random() < 0.3 else None
+            if idx == 0:
+                principals.append(
+                    user_dict(f"u{idx}", ACCT1, policies=[inline_policy("p", *stmts_list)], boundary=bnd)
+                )
+            else:
+                principals.append(
+                    role_dict(
+                        f"r{idx}",
+                        ACCT1,
+                        policies=[inline_policy("p", *stmts_list)],
+                        boundary=bnd,
+                        trust=trust_account(ACCT1) if rng.random() < 0.6 else trust_service("lambda.amazonaws.com"),
+                    )
+                )
+
+        cmk = key_dict("cmk", manager="CUSTOMER", origin=rng.choice(["AWS_KMS", "EXTERNAL"]))
+        use_key = cmk["arn"] if rng.random() < 0.4 else None
+        s_kind = rng.choice(["s3", "rds", "dynamodb", "ebs"])
+        if s_kind == "s3":
+            store = s3_dict(
+                "s0",
+                versioning=rng.choice(["Enabled", "Off"]),
+                mfa_delete=rng.choice([True, False]),
+                kms_key_arn=use_key,
+            )
+        elif s_kind == "rds":
+            store = rds_dict(
+                "s0",
+                deletion_protection=rng.choice([True, False]),
+                automated_backup_days=rng.choice([0, 7]),
+                kms_key_arn=use_key,
+            )
+        elif s_kind == "dynamodb":
+            store = dynamo_dict(
+                "s0",
+                deletion_protection=rng.choice([True, False]),
+                pitr=rng.choice([True, False]),
+                pitr_days=rng.choice([1, 7, 35]),
+                kms_key_arn=use_key,
+            )
+        else:
+            store = ebs_dict("s0", kms_key_arn=use_key)
+
+        vaults = []
+        if rng.random() < 0.4:
+            vaults.append(
+                vault_dict(
+                    "v0",
+                    locked=rng.choice([True, False]),
+                    lock_date="2026-12-01T00:00:00Z",
+                    recovery_points=[
+                        rp_dict("rp0", store["arn"], delete_at="2027-02-01T00:00:00Z", kms_key_arn=use_key)
+                    ],
+                )
+            )
+
+        import copy
+
+        base_raw = snapshot_dict(
+            account_dict(
+                ACCT1,
+                org_member=org_mem,
+                scps=scps,
+                principals=principals,
+                keys=[cmk],
+                vaults=vaults,
+                stores=[store],
+            )
+        )
+        base_res = analyze(parse_snapshot(base_raw))
+        base_sevs = {sr.store.arn: sev[sr.verdict] for sr in base_res.stores}
+
+        # Adding an Allow must never lower severity.
+        allow_raw = copy.deepcopy(base_raw)
+        target_p = allow_raw["accounts"][0]["principals"][rng.randrange(len(principals))]
+        target_p["policies"][0]["document"]["Statement"].append(
+            stmt("Allow", rng.choice(actions_pool), "*", condition=rng.choice(cond_pool))
+        )
+        allow_res = analyze(parse_snapshot(allow_raw))
+        for sr in allow_res.stores:
+            assert sev[sr.verdict] >= base_sevs[sr.store.arn], f"seed {seed}: Allow lowered severity"
+
+        # Adding a Deny or an SCP Deny must never raise severity.
+        deny_raw = copy.deepcopy(base_raw)
+        if org_mem is True and rng.random() < 0.5:
+            scp_deny = policy_doc(stmt("Allow", "*", "*"), stmt("Deny", rng.choice(actions_pool), "*"))
+            if deny_raw["accounts"][0]["scps"] is None:
+                deny_raw["accounts"][0]["scps"] = [[scp_deny]]
+            else:
+                deny_raw["accounts"][0]["scps"].append([scp_deny])
+        else:
+            dp = deny_raw["accounts"][0]["principals"][rng.randrange(len(principals))]
+            dp["policies"][0]["document"]["Statement"].append(
+                stmt("Deny", rng.choice(actions_pool), "*", condition=rng.choice(cond_pool))
+            )
+        deny_res = analyze(parse_snapshot(deny_raw))
+        for sr in deny_res.stores:
+            assert sev[sr.verdict] <= base_sevs[sr.store.arn], f"seed {seed}: Deny/SCP raised severity"

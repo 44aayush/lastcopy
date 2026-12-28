@@ -413,3 +413,54 @@ def test_hostile_names_inert_in_text_and_html() -> None:
     assert doc.count("&lt;script&gt;alert(1)&lt;/script&gt;") >= 3
     assert "\x1b" not in doc
     assert "\x9b" not in doc
+
+
+def test_report_warnings_banner_regions_covered_and_safe_restore_disclaimer() -> None:
+    analysis, plan = _sample_analysis_and_plan()
+    txt = render_text(analysis, plan, color=False)
+    doc = render_html(analysis, plan)
+    data = json.loads(render_json(analysis, plan))
+
+    # Warning count banner right under the lead paragraph, plus "not recorded" when regions empty.
+    assert "1 thing could not be read or needs attention, so the picture may be incomplete. See Limits and warnings." in txt
+    assert "1 thing could not be read or needs attention, so the picture may be incomplete. See Limits and warnings." in doc
+    assert "Regions covered: not recorded" in txt
+    assert "Regions covered: not recorded" in doc
+    assert data["regions"] == []
+    _assert_no_banned_words(txt)
+    _assert_no_banned_words(doc)
+
+    # Multi-region, safe snapshot, and 3 warnings.
+    safe_raw = snapshot_dict(
+        account_dict(
+            ACCT1,
+            principals=[user_dict("ro", ACCT1, policies=[inline_policy("ro", stmt("Allow", "s3:Get*", "*"))])],
+            stores=[
+                s3_dict(
+                    "safe-bkt",
+                    versioning="Enabled",
+                    object_lock={
+                        "mode": "COMPLIANCE",
+                        "days": 30,
+                        "all_locked_until": "2027-12-28T00:00:00Z",
+                    },
+                )
+            ],
+        ),
+        warnings=["W1", "W2", "W3"],
+        regions=["us-east-1", "eu-west-1"],
+    )
+    safe_analysis = analyze(parse_snapshot(safe_raw))
+    safe_txt = render_text(safe_analysis, None, color=False)
+    safe_doc = render_html(safe_analysis, None)
+    safe_json = json.loads(render_json(safe_analysis, None))
+
+    assert "This does not prove that the backups restore. Test a restore." in safe_txt
+    assert "This does not prove that the backups restore. Test a restore." in safe_doc
+    assert "3 things could not be read or need attention, so the picture may be incomplete. See Limits and warnings." in safe_txt
+    assert "3 things could not be read or need attention, so the picture may be incomplete. See Limits and warnings." in safe_doc
+    assert "Regions covered: us-east-1, eu-west-1" in safe_txt
+    assert "Regions covered: us-east-1, eu-west-1" in safe_doc
+    assert safe_json["regions"] == ["us-east-1", "eu-west-1"]
+    _assert_no_banned_words(safe_txt)
+    _assert_no_banned_words(safe_doc)

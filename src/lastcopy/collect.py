@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -202,6 +202,12 @@ def _list_dynamodb_backups(ddb: Any, table_name: str) -> list[dict[str, Any]]:
     return items
 
 
+def _as_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def _arn_region(arn: str, default_region: str) -> str:
     if arn.startswith("arn:"):
         parts = arn.split(":", 5)
@@ -212,6 +218,7 @@ def _arn_region(arn: str, default_region: str) -> str:
 
 def _resolve_kms_key(
     raw_key: str | None,
+    resource_arn: str,
     region: str,
     get_client: Callable[[str, str], Any],
     known_keys: dict[tuple[str, str], str],
@@ -228,7 +235,8 @@ def _resolve_kms_key(
     target_region = _arn_region(raw_key, region)
     cache_key = (target_region, raw_key)
     if cache_key in resolved_cache:
-        return resolved_cache[cache_key]
+        cached = resolved_cache[cache_key]
+        return cached if cached else f"unknown-key:{resource_arn}"
     if cache_key in known_keys:
         arn = known_keys[cache_key]
         resolved_cache[cache_key] = arn
@@ -243,9 +251,14 @@ def _resolve_kms_key(
             return arn
     except (*error_types, NotImplementedError) as exc:
         warnings.append(
-            f"KMS DescribeKey failed for {raw_key} ({context}, {target_region}): {_error_code(exc)}"
+            f"KMS DescribeKey failed for {raw_key} ({context}, {target_region}): {_error_code(exc)}; treating key as unknown"
         )
-    return raw_key
+    else:
+        warnings.append(
+            f"KMS key {raw_key} ({context}, {target_region}) could not be resolved; treating key as unknown"
+        )
+    resolved_cache[cache_key] = ""
+    return f"unknown-key:{resource_arn}"
 
 
 def _collect_iam(
@@ -313,20 +326,22 @@ def _collect_iam(
             entries.append({"name": pol_name, "arn": pol_arn, "document": doc})
         return entries
 
-    def _boundary_doc(raw_boundary: dict[str, Any] | None, owner_label: str) -> dict[str, Any] | None:
+    def _boundary_info(
+        raw_boundary: dict[str, Any] | None, owner_label: str
+    ) -> tuple[dict[str, Any] | None, str | None]:
         if not raw_boundary:
-            return None
+            return None, None
         pb_arn = raw_boundary.get("PermissionsBoundaryArn")
         if not pb_arn:
-            return None
+            return None, None
         doc = managed_policies.get(pb_arn)
         # A boundary only restricts, so a conditional stand-in would make verdicts safer: drop it.
         if doc is None or pb_arn in unparsed_policies:
             warnings.append(
                 f"IAM permissions boundary {pb_arn} on {owner_label} could not be read; ignoring it, results may over-report"
             )
-            return None
-        return doc
+            return None, None
+        return doc, pb_arn
 
     principals: list[dict[str, Any]] = []
 
@@ -394,7 +409,7 @@ def _collect_iam(
                     seen_managed.add(entry["arn"])
                     pols.append(entry)
 
-        boundary = _boundary_doc(u.get("PermissionsBoundary"), f"user {uname}")
+        boundary, boundary_arn = _boundary_info(u.get("PermissionsBoundary"), f"user {uname}")
 
         try:
             keys_meta = _paginate(iam, "list_access_keys", "AccessKeyMetadata", UserName=uname)
@@ -429,6 +444,7 @@ def _collect_iam(
                 "policies": pols,
                 "groups": user_groups,
                 "boundary": boundary,
+                "boundary_arn": boundary_arn,
                 "trust": None,
                 "access_keys": access_keys,
                 "console_password": console_password,
@@ -453,7 +469,7 @@ def _collect_iam(
             pols.append({"name": ip.get("PolicyName", ""), "arn": None, "document": doc})
         pols.extend(_attached_policy_entries(r.get("AttachedManagedPolicies", []), f"role {rname}"))
 
-        boundary = _boundary_doc(r.get("PermissionsBoundary"), f"role {rname}")
+        boundary, boundary_arn = _boundary_info(r.get("PermissionsBoundary"), f"role {rname}")
         raw_trust = r.get("AssumeRolePolicyDocument")
         trust = _decode_policy_doc(raw_trust) if raw_trust is not None else None
         if trust is None:
@@ -470,6 +486,7 @@ def _collect_iam(
                 "policies": pols,
                 "groups": None,
                 "boundary": boundary,
+                "boundary_arn": boundary_arn,
                 "trust": trust,
                 "access_keys": 0,
                 "console_password": False,
@@ -595,13 +612,18 @@ def _fetch_kms_key_entry(
     policy_doc: dict[str, Any] | None = None
     try:
         pol_resp = kms.get_key_policy(KeyId=key_arn, PolicyName="default")
-        policy_doc = _decode_policy_doc(pol_resp.get("Policy"))
-        if pol_resp.get("Policy") is not None and policy_doc is None:
-            warnings.append(f"KMS key policy for {key_arn} in {region} could not be parsed")
+        raw_pol = pol_resp.get("Policy")
+        policy_doc = _decode_policy_doc(raw_pol)
+        if raw_pol is None or policy_doc is None:
+            warnings.append(
+                f"KMS key policy for {key_arn} in {region} could not be parsed; treating as conditional allow"
+            )
+            policy_doc = _unreadable_resource_doc()
     except (*error_types, NotImplementedError) as exc:
         warnings.append(
             f"KMS GetKeyPolicy failed for {key_arn} in {region}: {_error_code(exc)}"
         )
+        policy_doc = _unreadable_resource_doc()
 
     return {
         "arn": key_arn,
@@ -649,6 +671,7 @@ def _collect_s3(
     default_region: str,
     known_keys: dict[tuple[str, str], str],
     resolved_kms: dict[tuple[str, str], str],
+    resource_created_at: dict[str, datetime],
     warnings: list[str],
     error_types: tuple[type[Exception], ...],
 ) -> list[dict[str, Any]]:
@@ -663,6 +686,8 @@ def _collect_s3(
     for b in buckets:
         bname = b["Name"]
         barn = f"arn:aws:s3:::{bname}"
+        if isinstance(b.get("CreationDate"), datetime):
+            resource_created_at[barn] = b["CreationDate"]
 
         try:
             loc = s3_global.get_bucket_location(Bucket=bname).get("LocationConstraint")
@@ -729,6 +754,7 @@ def _collect_s3(
                 if raw_key_id:
                     kms_key_arn = _resolve_kms_key(
                         raw_key_id,
+                        barn,
                         bucket_region,
                         get_client,
                         known_keys,
@@ -806,6 +832,7 @@ def _collect_rds_region(
     region: str,
     known_keys: dict[tuple[str, str], str],
     resolved_kms: dict[tuple[str, str], str],
+    resource_created_at: dict[str, datetime],
     warnings: list[str],
     error_types: tuple[type[Exception], ...],
     skipped_cluster_members: list[str],
@@ -819,6 +846,7 @@ def _collect_rds_region(
 
     by_id: dict[str, dict[str, Any]] = {}
     by_arn: dict[str, dict[str, Any]] = {}
+    inst_resource_ids: dict[str, str] = {}
     stores: list[dict[str, Any]] = []
 
     for inst in instances:
@@ -829,6 +857,11 @@ def _collect_rds_region(
             continue
 
         db_arn = inst["DBInstanceArn"]
+        if isinstance(inst.get("InstanceCreateTime"), datetime):
+            resource_created_at[db_arn] = inst["InstanceCreateTime"]
+        dbi_rid = inst.get("DbiResourceId")
+        if isinstance(dbi_rid, str) and dbi_rid:
+            inst_resource_ids[db_id] = dbi_rid
         if inst.get("StorageEncrypted") and not inst.get("KmsKeyId"):
             kms_arn: str | None = f"unknown-key:{db_arn}"
             warnings.append(
@@ -837,6 +870,7 @@ def _collect_rds_region(
         else:
             kms_arn = _resolve_kms_key(
                 inst.get("KmsKeyId"),
+                db_arn,
                 region,
                 get_client,
                 known_keys,
@@ -887,8 +921,16 @@ def _collect_rds_region(
         for snap in snaps:
             if snap.get("Status") != "available":
                 continue
-            target = by_id.get(snap.get("DBInstanceIdentifier", ""))
+            db_id = snap.get("DBInstanceIdentifier", "")
+            target = by_id.get(db_id)
             if target is None:
+                continue
+            expected_rid = inst_resource_ids.get(db_id)
+            snap_rid = snap.get("DbiResourceId")
+            if expected_rid and isinstance(snap_rid, str) and snap_rid and snap_rid != expected_rid:
+                warnings.append(
+                    f"Ignored RDS snapshot {snap.get('DBSnapshotArn', '')} for {db_id} in {region}: DbiResourceId differs from instance"
+                )
                 continue
             created = snap.get("SnapshotCreateTime")
             if not isinstance(created, datetime):
@@ -902,6 +944,7 @@ def _collect_rds_region(
             else:
                 snap_kms = _resolve_kms_key(
                     snap.get("KmsKeyId"),
+                    snap_arn,
                     region,
                     get_client,
                     known_keys,
@@ -929,6 +972,7 @@ def _collect_dynamodb_region(
     account_id: str,
     known_keys: dict[tuple[str, str], str],
     resolved_kms: dict[tuple[str, str], str],
+    resource_created_at: dict[str, datetime],
     warnings: list[str],
     error_types: tuple[type[Exception], ...],
 ) -> list[dict[str, Any]]:
@@ -947,6 +991,8 @@ def _collect_dynamodb_region(
         try:
             tbl = ddb.describe_table(TableName=tname).get("Table", {})
             table_arn = tbl.get("TableArn") or table_arn
+            if isinstance(tbl.get("CreationDateTime"), datetime):
+                resource_created_at[table_arn] = tbl["CreationDateTime"]
             deletion_protection = bool(tbl.get("DeletionProtectionEnabled", False))
             sse = tbl.get("SSEDescription") or {}
             # ENABLING and DISABLING tables may still depend on the KMS key.
@@ -954,6 +1000,7 @@ def _collect_dynamodb_region(
                 if sse.get("KMSMasterKeyArn"):
                     kms_key_arn = _resolve_kms_key(
                         sse.get("KMSMasterKeyArn"),
+                        table_arn,
                         region,
                         get_client,
                         known_keys,
@@ -971,16 +1018,21 @@ def _collect_dynamodb_region(
             kms_key_arn = f"unknown-key:{table_arn}"
 
         pitr = False
+        pitr_days = 35
         try:
             cb = ddb.describe_continuous_backups(TableName=tname).get(
                 "ContinuousBackupsDescription", {}
             )
             pitr_desc = cb.get("PointInTimeRecoveryDescription") or {}
             pitr = pitr_desc.get("PointInTimeRecoveryStatus") == "ENABLED"
+            raw_days = pitr_desc.get("RecoveryPeriodInDays")
+            if isinstance(raw_days, int) and not isinstance(raw_days, bool) and raw_days >= 0:
+                pitr_days = raw_days
         except (*error_types, NotImplementedError) as exc:
             warnings.append(
                 f"DynamoDB DescribeContinuousBackups failed for {tname} in {region}: {_error_code(exc)}"
             )
+            pitr_days = 1
 
         backups: list[dict[str, Any]] = []
         try:
@@ -1027,6 +1079,7 @@ def _collect_dynamodb_region(
                 "kms_key_arn": kms_key_arn,
                 "deletion_protection": deletion_protection,
                 "pitr": pitr,
+                "pitr_days": pitr_days,
                 "policy": policy_doc,
                 "backups": backups,
             }
@@ -1041,6 +1094,7 @@ def _collect_ec2_region(
     account_id: str,
     known_keys: dict[tuple[str, str], str],
     resolved_kms: dict[tuple[str, str], str],
+    resource_created_at: dict[str, datetime],
     warnings: list[str],
     error_types: tuple[type[Exception], ...],
 ) -> list[dict[str, Any]]:
@@ -1056,10 +1110,13 @@ def _collect_ec2_region(
     for vol in volumes:
         vol_id = vol["VolumeId"]
         vol_arn = f"arn:aws:ec2:{region}:{account_id}:volume/{vol_id}"
+        if isinstance(vol.get("CreateTime"), datetime):
+            resource_created_at[vol_arn] = vol["CreateTime"]
         if vol.get("Encrypted"):
             if vol.get("KmsKeyId"):
                 kms_arn: str | None = _resolve_kms_key(
                     vol.get("KmsKeyId"),
+                    vol_arn,
                     region,
                     get_client,
                     known_keys,
@@ -1105,11 +1162,12 @@ def _collect_ec2_region(
             if not isinstance(start_time, datetime):
                 continue
             snap_id = snap["SnapshotId"]
-            snap_arn = f"arn:aws:ec2:{region}:{account_id}:snapshot/{snap_id}"
+            snap_arn = f"arn:aws:ec2:{region}::snapshot/{snap_id}"
             if snap.get("Encrypted"):
                 if snap.get("KmsKeyId"):
                     snap_kms: str | None = _resolve_kms_key(
                         snap.get("KmsKeyId"),
+                        snap_arn,
                         region,
                         get_client,
                         known_keys,
@@ -1172,6 +1230,7 @@ def _collect_backup_region(
     region: str,
     known_keys: dict[tuple[str, str], str],
     resolved_kms: dict[tuple[str, str], str],
+    resource_created_at: dict[str, datetime],
     collected_at: datetime,
     warnings: list[str],
     error_types: tuple[type[Exception], ...],
@@ -1198,14 +1257,18 @@ def _collect_backup_region(
             pol_resp = backup.get_backup_vault_access_policy(BackupVaultName=vname)
             raw_pol = pol_resp.get("Policy")
             policy_doc = _decode_policy_doc(raw_pol)
-            if raw_pol is not None and policy_doc is None:
-                warnings.append(f"Backup vault policy for {vname} in {region} could not be parsed")
+            if raw_pol is None or policy_doc is None:
+                warnings.append(
+                    f"Backup vault policy for {vname} in {region} could not be parsed; treating as conditional allow"
+                )
+                policy_doc = _unreadable_resource_doc()
         except (*error_types, NotImplementedError) as exc:
             code = _error_code(exc)
             if code != "ResourceNotFoundException":
                 warnings.append(
                     f"Backup GetBackupVaultAccessPolicy failed for {vname} in {region}: {code}"
                 )
+                policy_doc = _unreadable_resource_doc()
 
         recovery_points: list[dict[str, Any]] = []
         try:
@@ -1222,34 +1285,39 @@ def _collect_backup_region(
                 res_arn = rp.get("ResourceArn")
                 if not res_arn:
                     continue
+                created = rp.get("CreationDate")
+                if not isinstance(created, datetime):
+                    continue
+                res_created = resource_created_at.get(res_arn)
+                if res_created is not None and _as_utc(created) < _as_utc(res_created):
+                    warnings.append(
+                        f"Ignored backup recovery point {rp.get('RecoveryPointArn', '')} in {vname} created before resource {res_arn}"
+                    )
+                    continue
                 by_resource.setdefault(res_arn, []).append(rp)
 
             for res_arn, rps in by_resource.items():
                 rps.sort(
-                    key=lambda item: (
-                        item.get("CreationDate")
-                        if isinstance(item.get("CreationDate"), datetime)
-                        else collected_at
-                    ),
+                    key=lambda item: _as_utc(item["CreationDate"]),
                     reverse=True,
                 )
                 for rp in rps[:5]:
-                    created = rp.get("CreationDate")
-                    if not isinstance(created, datetime):
-                        continue
+                    created = rp["CreationDate"]
                     del_at = (rp.get("CalculatedLifecycle") or {}).get("DeleteAt")
-                    if (
-                        rp.get("IsEncrypted")
-                        and not rp.get("EncryptionKeyArn")
-                        and rp.get("EncryptionKeyType") != "AWS_OWNED_KMS_KEY"
+                    if not isinstance(del_at, datetime):
+                        del_after = (rp.get("Lifecycle") or {}).get("DeleteAfterDays")
+                        if isinstance(del_after, (int, float)) and not isinstance(del_after, bool):
+                            del_at = _as_utc(created) + timedelta(days=int(del_after))
+                    if rp.get("IsEncrypted") is False:
+                        kms_arn: str | None = None
+                    elif rp.get("EncryptionKeyType") == "AWS_OWNED_KMS_KEY" and not rp.get(
+                        "EncryptionKeyArn"
                     ):
-                        kms_arn: str | None = f"unknown-key:{rp['RecoveryPointArn']}"
-                        warnings.append(
-                            f"Backup recovery point {rp['RecoveryPointArn']} is encrypted without EncryptionKeyArn; treating key as unknown"
-                        )
-                    else:
+                        kms_arn = None
+                    elif rp.get("EncryptionKeyArn"):
                         kms_arn = _resolve_kms_key(
                             rp.get("EncryptionKeyArn"),
+                            rp["RecoveryPointArn"],
                             region,
                             get_client,
                             known_keys,
@@ -1257,6 +1325,11 @@ def _collect_backup_region(
                             warnings,
                             error_types,
                             f"Backup recovery point {rp.get('RecoveryPointArn', '')}",
+                        )
+                    else:
+                        kms_arn = f"unknown-key:{rp['RecoveryPointArn']}"
+                        warnings.append(
+                            f"Backup recovery point {rp['RecoveryPointArn']} has unknown encryption key; treating key as unknown"
                         )
                     recovery_points.append(
                         {
@@ -1359,10 +1432,17 @@ def collect(
             )
         )
 
+    resource_created_at: dict[str, datetime] = {}
     stores: list[dict[str, Any]] = []
     stores.extend(
         _collect_s3(
-            get_client, default_region, known_keys, resolved_kms, warnings, error_types
+            get_client,
+            default_region,
+            known_keys,
+            resolved_kms,
+            resource_created_at,
+            warnings,
+            error_types,
         )
     )
 
@@ -1374,6 +1454,7 @@ def collect(
                 region,
                 known_keys,
                 resolved_kms,
+                resource_created_at,
                 warnings,
                 error_types,
                 skipped_cluster_members,
@@ -1386,6 +1467,7 @@ def collect(
                 account_id,
                 known_keys,
                 resolved_kms,
+                resource_created_at,
                 warnings,
                 error_types,
             )
@@ -1397,6 +1479,7 @@ def collect(
                 account_id,
                 known_keys,
                 resolved_kms,
+                resource_created_at,
                 warnings,
                 error_types,
             )
@@ -1415,6 +1498,7 @@ def collect(
                 region,
                 known_keys,
                 resolved_kms,
+                resource_created_at,
                 collected_at,
                 warnings,
                 error_types,
@@ -1464,6 +1548,7 @@ def collect(
         "schema_version": 1,
         "collected_at": _iso(collected_at),
         "warnings": dedup_warnings,
+        "regions": list(unique_regions),
         "accounts": [
             {
                 "account_id": account_id,

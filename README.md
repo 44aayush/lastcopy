@@ -1,115 +1,131 @@
 # lastcopy
 
-If one credential in your AWS estate were stolen, could whoever holds it erase a data store **and every backup of it**?
+If one credential in your AWS accounts were stolen, could whoever holds it erase a data store **and every backup of it**?
 
-Most scanners check settings one at a time ("is versioning on?"). lastcopy joins IAM identity policies, permission boundaries, service control policies (SCPs), role assumption and elevation chains, KMS key policies, resource policies, and immutability locks into an offline graph. It reports a single verdict per data store with the evidence chain that led to it, then proposes candidate fixes and re-runs the analysis on each fix so you see its verified effect.
+Ransomware crews go for the backups first. Small clinics, schools, charities and councils are often the ones that cannot recover, and "backups are on" does not answer the question. lastcopy does: it reads your permissions, role chains, encryption keys and backup locks, works out who can destroy what, and shows the path an attacker would take. Then it suggests fixes and re-runs the analysis with each one applied, so you see what it would change.
 
-It is built for teams operating AWS accounts who need to know whether their backups actually survive a compromised credential, including clinics, schools, charities, local councils, and lean engineering teams.
+It only reads. It never changes anything in AWS, and it never reads the contents of your files, tables or databases.
 
 ## Try it in one minute
 
-lastcopy runs from a source checkout (it is not published on PyPI). Requires Python 3.11+ and `uv`. From the project directory (the one containing `pyproject.toml`), run:
+You need Python 3.11 or later and [uv](https://docs.astral.sh/uv/). From this directory:
 
 ```sh
 uv run lastcopy demo
-```
-
-To generate a self-contained HTML report:
-
-```sh
 uv run lastcopy demo --format html -o report.html
 ```
 
-Sample output:
+The demo is a fictional clinic whose backups all look fine at first glance. Part of its output:
 
-<!-- DEMO OUTPUT -->
+```text
+3 of 5 data stores can be erased, backups included, with one stolen credential
+The access key of ci-deploy is enough: whoever holds it can erase appointments, patient-records and website-assets, with every backup.
+Summary: 3 erasable, 0 conditional, 1 delayed, 1 store survives
 
-## Use on your own account
+* patient-records [rds, account 111111111111]: ERASABLE
+  One stolen credential can erase this and every backup.
+  Credentials that can erase it: 3 credentials
+  Path:
+    1. Start with the access key of ci-deploy
+    2. ci-deploy (111111111111) switches into role ops-role (111111111111)
+  Then, for each copy:
+    * live data (Ongoing): Turn off deletion protection and delete the database, now
+    * RDS automated backups (7d) (Ongoing): Set retention to 0 days, now
+    * RDS snapshot × 2 (20 Dec to 27 Dec 2026): Delete directly, now
+    * AWS Backup (clinic-vault) (27 Dec 2026): Delete directly, now
+  Other credentials that can do the same: ops-role and sso-admin
+...
 
-Analysis runs offline using only the Python standard library. Only the collector needs AWS credentials and `boto3`.
-
-1. Print the read-only IAM policy required by the collector and attach it to the role or user you will collect with:
-
-```sh
-uv run lastcopy collector-policy > lastcopy-readonly.json
+Recommended fixes:
+Each fix was tested by re-running the analysis with it applied.
+End state: 0 erasable, 0 conditional, 0 delayed, 5 stores survive
+1. Compliance-lock backup vault clinic-vault in us-east-1
+  Effect: patient-records: erasable → survives
+...
 ```
 
-2. Collect a snapshot (written with mode `0600`). Pass `--region` once or repeatedly; if omitted, the AWS session default region is used:
+`uv run lastcopy demo --fixed` shows the same clinic after the fixes.
+
+## Use it on your own account
+
+1. Print the read-only IAM policy the collector needs, and attach it to the user or role you will run it with:
+
+   ```sh
+   uv run lastcopy collector-policy > lastcopy-readonly.json
+   ```
+
+2. Collect a snapshot. Name **every region you use**: data in other regions is not seen.
+
+   ```sh
+   uv run --extra aws lastcopy collect --region us-east-1 --region eu-west-1 -o prod.snapshot.json
+   ```
+
+3. Analyse it. This step is offline and needs no AWS access:
+
+   ```sh
+   uv run lastcopy analyze prod.snapshot.json --format html -o report.html
+   ```
+
+If your backups live in a second account, collect that one too and pass both files. Only then can lastcopy follow roles that cross between them:
 
 ```sh
-uv run --extra aws lastcopy collect --region us-east-1 --region us-west-2 -o prod.snapshot.json
+uv run lastcopy analyze prod.snapshot.json backup.snapshot.json
 ```
 
-3. Analyze the snapshot offline:
-
-```sh
-uv run lastcopy analyze prod.snapshot.json
-```
-
-4. Analyze several accounts together to follow cross-account role assumptions, cross-account S3 replication, and cross-account AWS Backup vaults:
-
-```sh
-uv run lastcopy analyze prod.snapshot.json backups.snapshot.json
-```
+**Snapshot files are sensitive.** They hold no data and no secrets, but they are a map of your permissions. They are written so that only you can read them. Do not commit or share them.
 
 ## Reading the verdicts
 
-For each data store, lastcopy evaluates the worst case across every non-service-linked IAM user and role in the snapshot:
+| Verdict | Meaning |
+| --- | --- |
+| `erasable` | One stolen credential can erase the data and every backup within 48 hours |
+| `conditional` | The same, if something lastcopy cannot check turns out to be true |
+| `delayed` | Possible, but the attacker has to wait days, so you have a chance to notice |
+| `survives` | No single credential can erase every copy |
 
-| Verdict | Condition | Meaning |
-| --- | --- | --- |
-| `erasable` | Some credential has fast = YES | One stolen credential can erase live data and every verified backup within 48 hours |
-| `conditional` | Otherwise, some fast = MAYBE | Same, if an IAM condition or partial resource scope we cannot statically evaluate holds |
-| `delayed` | Otherwise, some eventual >= MAYBE | Destruction is possible, but forced to wait days (e.g. KMS deletion window or short lock) |
-| `survives` | Otherwise | No single credential can destroy every copy |
+For stores that survive, the report says why. "Locked" means a real lock holds that nobody can lift. "Protected by permissions only" is weaker: a policy change could undo it.
 
-A surviving store reports a basis:
+When lastcopy is unsure, it says `conditional`. Two common causes have a remedy:
 
-- `immutable`: at least one verified copy cannot be destroyed by any credential even eventually.
-- `permissions`: no single credential can reach and delete all copies, though no copy is immutable.
+- **S3 Object Lock.** A default retention rule protects each object only for a while after it was written, and lastcopy cannot see how old your objects are. If you have checked (for example with S3 Inventory), add `"all_locked_until": "<date>"` to the bucket's `object_lock` in the snapshot.
+- **S3 replication.** It skips objects that existed before the rule. If you have copied those too, set `"complete": true` on the entry in `replicates_to`.
 
-A store with no verified backup copies is flagged `no_backup`.
+## Before you apply a fix
 
-## How it decides
+Read the caution printed with it. A compliance lock cannot be removed by anyone, including you and AWS support, and you pay for the storage until it expires. That is the point of it, so try it on a test resource first.
 
-lastcopy uses a three-valued policy evaluator (`NO < MAYBE < YES`) and a widest-path reachability graph over IAM principals (covering `sts:AssumeRole`, user takeover, trust policy rewriting, `iam:PassRole` via EC2 or Lambda, and self-elevation, plus rewriting bucket, key, vault, or table policies when `Put*Policy` or `Delete*Policy` is allowed). For each store, it evaluates destruction routes for live data, every verified backup copy, and their KMS encryption keys. Candidate fixes are re-evaluated against the modified snapshot before being recommended. See [docs/design.md](docs/design.md) for the full model and rules.
-
-## Use in CI
-
-Use `--fail-on` to fail a CI check when any store meets or exceeds a severity threshold:
+## Use it in CI
 
 ```sh
 uv run lastcopy analyze prod.snapshot.json --fail-on erasable
 ```
 
-Supported thresholds are `erasable`, `conditional`, and `delayed` (each fails on its own level and anything worse).
+This exits with 1 if any store is `erasable`. `conditional` and `delayed` work the same way and include everything worse. Input errors exit with 2.
 
-## What it does not cover
+## What it does not tell you
 
-- **Unsupported services in v1**: Aurora clusters (cluster member RDS instances are skipped with a warning), EFS, FSx, Redshift, and other clouds.
-- **Commercial AWS partition only**: only the commercial AWS partition (`arn:aws:`) is supported in v1 (AWS GovCloud and China partitions are rejected).
-- **No automated remediation or data-plane checks**: lastcopy does not apply fixes, does not test SQL `DROP` or data-plane database credentials, and does not read object, item, or database contents.
-- **Out-of-scope IAM features**: anonymous/public access, session policies, and the account root user.
-- **Management accounts and root users**: an SCP does not bind the AWS Organizations management account, and nothing except immutability (Object Lock compliance mode, locked EBS snapshots, locked AWS Backup vaults past their lock date) binds the account root user.
-- **Object Lock scope**: S3 Object Lock default retention applies only to objects written after it was enabled; existing objects require S3 Batch Operations.
-- **RDS automated backups**: setting automated backup retention to 0 is assumed to remove existing automated backups.
-- **Missing SCPs**: if Organizations calls are denied, `scps` is recorded as `null` and verdicts may over-report risk.
-- **Point in time**: a snapshot describes the account configuration at the moment it was collected.
+- **Whether your backups restore.** Only a test restore shows that.
+- **Anything about the root user.** Root can undo everything except a compliance lock. Protect it with MFA and do not use it.
+- **Services it does not know:** Aurora, EFS, FSx, Redshift, and other clouds. Aurora databases produce a warning.
+- **Damage from inside a database** (SQL `DROP`), public buckets, or session policies.
+- **Every way to gain privileges.** It covers the common ones, listed in [docs/design.md](docs/design.md), not every AWS service.
+- **GovCloud and China regions.**
+- **Service control policies**, unless the collector is allowed to read them. Without them it may report more risk than there is.
+- **Changes since the snapshot.** It describes one moment.
 
-## Snapshot files are sensitive
+It assumes that setting RDS backup retention to 0 deletes the existing automated backups.
 
-Snapshot JSON files contain your IAM users, roles, inline and managed policies, trust relationships, KMS key policies, and data store inventory. `lastcopy collect` creates snapshot files with permissions `0600`. Do not commit snapshots to git or attach them to public issues.
+**How far it has been tested:** the analysis has an extensive test suite and two adversarial reviews. The collector has been tested against a simulated AWS (moto) and AWS's published API definitions, not yet against a live account. Check the first report you get against what you know about your own setup.
+
+## How it decides
+
+lastcopy has its own IAM policy evaluator with three answers (no, maybe, yes) and never treats "maybe" as safe. It follows each credential through the roles it can assume and the permissions it could grant itself, then checks each copy of each data store, including the encryption key it depends on: a locked backup is useless once its key is gone. The full rules are in [docs/design.md](docs/design.md).
 
 ## Development
 
-Run the offline test suite (without `boto3` or `moto`):
-
 ```sh
-uv run --with pytest python -m pytest -q
+uv run --with pytest python -m pytest -q                                      # without AWS libraries
+uv run --with pytest --with 'moto[all]' --with boto3 python -m pytest -q      # everything
 ```
 
-Run the full test suite including the AWS collector tests:
-
-```sh
-uv run --with pytest --with 'moto[all]' --with boto3 python -m pytest -q
-```
+MIT licence. To report a security problem, see [SECURITY.md](SECURITY.md).
