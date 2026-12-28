@@ -45,9 +45,11 @@ Aurora clusters, EFS, FSx, Redshift; other clouds; applying fixes; data-plane da
   "accounts": [ {
     "account_id": "111111111111", "name": str,
     "org_member": true | false | null,      // true = a member account that SCPs apply to
+    "management_account_id": str | null,    // the organisation's management account, if known
     "scps": null | [[policy, ...], ...],    // outer list = levels (root, OU, account); null = not collected
     "principals": [ { "arn", "type": "user"|"role", "name",
         "policies": [ {"name", "arn": str|null, "document": policy} ],   // inline, attached and group policies
+        "groups": [group arn] | null,        // users only; null = not collected
         "boundary": policy|null, "trust": policy|null,
         "access_keys": int, "console_password": bool, "mfa": bool|null } ],
     "keys": [ { "arn", "manager": "CUSTOMER"|"AWS", "origin": "AWS_KMS"|"EXTERNAL"|..., "policy": policy|null } ],
@@ -57,8 +59,8 @@ Aurora clusters, EFS, FSx, Redshift; other clouds; applying fixes; data-plane da
 
 STORE is one of (all have "type", "arn", "name", "kms_key_arn": str|null):
   s3:       "versioning": "Enabled"|"Suspended"|"Off", "mfa_delete": bool,
-            "object_lock": null | {"mode": "COMPLIANCE"|"GOVERNANCE", "days": int},
-            "policy": policy|null, "replicates_to": [bucket arn]
+            "object_lock": null | {"mode": "COMPLIANCE"|"GOVERNANCE", "days": int, "all_locked_until": ISO|null},
+            "policy": policy|null, "replicates_to": [ {"arn", "complete": bool} ]
   rds:      "deletion_protection": bool, "automated_backup_days": int, "automated_backup_arn": str|null,
             "snapshots": [ {"arn", "created_at", "kms_key_arn"} ]
   dynamodb: "deletion_protection": bool, "pitr": bool, "policy": policy|null,
@@ -67,7 +69,11 @@ STORE is one of (all have "type", "arn", "name", "kms_key_arn": str|null):
                             "lock": null | {"mode": "compliance"|"governance", "expires_at": ISO|null}} ]
 ```
 
-Missing optional fields take the *least safe* default (no lock, no protection, no versioning). Malformed input raises `SnapshotError` with a path such as `accounts[0].stores[2].arn`. "Now" is always `collected_at`, so results are reproducible.
+Two fields hold facts the collector cannot see and never sets; an operator who has checked them (for example with S3 Inventory) may add them by hand: `object_lock.all_locked_until` (every object version is locked at least until then) and `replicates_to[].complete` (objects older than the replication rule were copied too).
+
+Rejected with `SnapshotError`: duplicate account ids; ARNs outside the commercial partition (`arn:aws:`); a policy whose statements are not objects, or whose Action, Resource or Principal values are not strings or lists of strings; a policy document over 256 KB when serialised; an empty SCP level; an account that has stores, vaults or keys but no principals (its verdicts would mean nothing); dates that cannot be represented in UTC.
+
+Missing optional fields take the *least safe* default (no lock, no protection, no versioning, `complete` false). Malformed input raises `SnapshotError` with a path such as `accounts[0].stores[2].arn`. "Now" is always `collected_at`, so results are reproducible.
 
 ## Policy evaluation
 
@@ -76,10 +82,13 @@ Missing optional fields take the *least safe* default (no lock, no protection, n
 Statement matching:
 - `Action`/`NotAction` match case-insensitively with `*` and `?`. `Resource`/`NotResource` match case-sensitively with `*` and `?`. No other character is special (`[` is literal).
 - `${aws:username}` in a resource is replaced for users. A resource with any other policy variable matches as if the variable were `*`: an Allow through it is MAYBE, and a Deny through it is not relied on.
-- An Allow with a `Condition` yields MAYBE. A Deny with a `Condition` is not relied on: it lowers YES to MAYBE and never gives NO. An unconditional matching Deny gives NO.
+- Conditions any caller can satisfy at will are ignored: a Deny that applies only when `aws:SecureTransport` is false or `s3:TlsVersion` is too low is no obstacle, and an Allow that requires `aws:SecureTransport` true is unconditional. This only applies when those are the statement's only conditions.
+- An Allow with any other `Condition` yields MAYBE. A Deny with a `Condition` is not relied on: it lowers YES to MAYBE and never gives NO. An unconditional matching Deny gives NO.
 - Fields may be a string or a list; `Statement` may be an object or a list.
 - When the target is itself a pattern (`bucket/*`, "all objects"), a statement may cover only part of it, for example `bucket/2024/*`. An Allow that overlaps the target without covering it is MAYBE (part of the data is exposed). A Deny is only relied on if it covers the whole target; a Deny with `NotResource` overlapping the target is not relied on.
 - For "any resource will do" checks (`ec2:RunInstances`, `lambda:CreateFunction`, `lambda:InvokeFunction`, whose resource the attacker chooses), an overlapping Allow is as good as a covering one, and a partial Deny does not help.
+
+A principal in a resource policy given as an assumed-role session (`arn:aws:sts::A:assumed-role/R/session`) counts as role R.
 
 Combining, for a principal acting on a resource in the same account:
 1. Any unconditional explicit deny in identity policies, boundary, SCPs or the resource policy gives NO.
@@ -90,41 +99,51 @@ Combining, for a principal acting on a resource in the same account:
 6. KMS keys and role trust policies: identity policies only count if the key policy (or trust policy) delegates to the account root for that action. So the result is max(direct grant, min(identity side, delegation)), and a conditional delegation gives MAYBE. An unreadable key policy (`null`) is assumed to delegate; a missing trust policy allows nothing.
 7. A Deny that names the account root in a resource policy applies to every principal of that account.
 
-Across accounts: the identity side (identity, boundary, SCPs of the principal's account) **and** the resource policy must both allow. Naming the principal's account root counts as the resource side allowing it. Resources without resource policies are unreachable across accounts. SCPs of the resource's account do not apply to foreign principals.
+Across accounts: the identity side (identity, boundary, SCPs of the principal's account) **and** the resource policy must both allow. Naming the principal's account root counts as the resource side allowing it. Resources without resource policies are unreachable across accounts. SCPs of the resource's account do not apply to foreign principals. `kms:ScheduleKeyDeletion`, `kms:DeleteImportedKeyMaterial` and `kms:PutKeyPolicy` cannot be used across accounts at all.
 
-**Editing the guard.** A principal who can rewrite a resource policy can remove its denials and grant itself access. For every resource with a policy, if the principal has `Put*Policy` access at level X, its access to any action on the resource is at least min(X, the result with the resource policy replaced by "allow this principal everything"). With only `Delete*Policy`, the replacement is "no policy". Actions: S3 `s3:PutBucketPolicy`/`s3:DeleteBucketPolicy`; KMS `kms:PutKeyPolicy`; vault `backup:PutBackupVaultAccessPolicy`/`backup:DeleteBackupVaultAccessPolicy`; DynamoDB `dynamodb:PutResourcePolicy`/`dynamodb:DeleteResourcePolicy`.
+**Editing the guard.** A principal who can rewrite a resource policy can remove its denials and grant access to anyone. If any principal X that the credential reaches has `Put*Policy` access at level L on the resource:
+- *S3 actions and DynamoDB item actions*: the credential's access is at least L, whatever else X or its SCPs deny, because X can grant an outside account that the attacker owns, and SCPs do not bind outside principals.
+- *KMS keys and vaults* (no outside access for the actions we care about): at least min(L, the best result over every reached principal with the policy replaced by "allow this principal everything").
+With only `Delete*Policy`, the replacement is "no policy". Actions: S3 `s3:PutBucketPolicy`/`s3:DeleteBucketPolicy`; KMS `kms:PutKeyPolicy`; vault `backup:PutBackupVaultAccessPolicy`/`backup:DeleteBackupVaultAccessPolicy`; DynamoDB `dynamodb:PutResourcePolicy`/`dynamodb:DeleteResourcePolicy`. The evidence must name the policy edit as a step.
 
 ## Reach: what one credential can become
 
-Every user and role in the snapshot is a starting credential, except service-linked roles (`:role/aws-service-role/`), which are ignored everywhere. From a start, reach is the widest path (maximise the weakest link) over nodes `(principal, elevated?)`:
+Every user and role in the snapshot is a starting credential, except service-linked roles (`:role/aws-service-role/`), which are ignored everywhere, and roles whose trust policy names *only* AWS control-plane services that run no customer code (`backup`, `dlm`, `config`, `cloudtrail`, `monitoring.rds`, `vpc-flow-logs`, `s3`, `events`, `scheduler`, `application-autoscaling`, `autoscaling`, `support`, `trustedadvisor`, all `.amazonaws.com`). Nobody holds those credentials, but such roles can still be reached. From a start, reach is the widest path (maximise the weakest link) over principals:
 
-- **Assume role**: `sts:AssumeRole` on B, with B's trust policy as the resource policy, using the same-account and cross-account rules above.
+- **Assume role**: `sts:AssumeRole` on B, with B's trust policy as the resource policy.
 - **Take over a user** (same account): `iam:CreateAccessKey`, `iam:CreateLoginProfile` or `iam:UpdateLoginProfile` on user B.
 - **Rewrite trust** (same account): `iam:UpdateAssumeRolePolicy` on role B.
-- **Pass role** (same account): `iam:PassRole` on B, plus either `ec2:RunInstances` where B trusts `ec2.amazonaws.com`, or `lambda:CreateFunction` and `lambda:InvokeFunction` where B trusts `lambda.amazonaws.com`.
-- **Self-elevation**: a reached principal X that can `iam:PutUserPolicy`/`iam:AttachUserPolicy` (users) or `iam:PutRolePolicy`/`iam:AttachRolePolicy` (roles) on a reached principal Y, or `iam:CreatePolicyVersion` on a customer-managed policy attached to Y (never on `arn:aws:iam::aws:policy/`), makes Y *elevated*: Y gains allow-everything on the identity side. Y's boundary, SCPs and explicit denies still apply.
+- **Pass role** (same account): `iam:PassRole` on B, B trusts the service, and all of the service's actions are allowed: `ec2` RunInstances; `lambda` CreateFunction + InvokeFunction; `cloudformation` CreateStack; `ecs-tasks` ecs:RegisterTaskDefinition + ecs:RunTask; `glue` CreateJob + StartJobRun; `codebuild` CreateProject + StartBuild; `sagemaker` CreateNotebookInstance; `states` CreateStateMachine + StartExecution; `ssm` StartAutomationExecution.
+- **Hijack running code** (same account, always MAYBE, because we do not know which role the target uses): `lambda:UpdateFunctionCode` reaches roles trusting `lambda`; `ssm:SendCommand` or `ssm:StartSession` roles trusting `ec2`; `ecs:ExecuteCommand` roles trusting `ecs-tasks`; `cloudformation:UpdateStack`, `glue:UpdateJob` and `codebuild:UpdateProject` roles trusting those services.
+- **Elevate**: a reached principal X makes a reached principal Y *elevated* (allow-everything on the identity side; Y's boundary, SCPs and explicit denies still apply) with `iam:PutUserPolicy`/`iam:AttachUserPolicy` or `iam:PutRolePolicy`/`iam:AttachRolePolicy` on Y; `iam:PutGroupPolicy`/`iam:AttachGroupPolicy` on a group of Y (MAYBE at best if `groups` is null, checked against `arn:aws:iam::ACCOUNT:group/*`); or `iam:CreatePolicyVersion` on a customer-managed policy attached to Y. `iam:SetDefaultPolicyVersion` on such a policy, and `iam:AddUserToGroup`, give MAYBE.
+- **Become account admin**: a synthetic principal per account ("a new admin in account A") with allow-everything, no boundary and no denies; only SCPs bind it. X gets there by either
+  - creating it: `iam:CreateUser` + (`iam:AttachUserPolicy` or `iam:PutUserPolicy`) + `iam:CreateAccessKey`, or `iam:CreateRole` + (`iam:AttachRolePolicy` or `iam:PutRolePolicy`), all as any-resource checks; or
+  - freeing itself: X is elevated, can delete or detach policies on itself (`iam:DetachUserPolicy`/`iam:DeleteUserPolicy` or the role equivalents), and has no boundary or can remove it (`iam:DeleteUserPermissionsBoundary`/`iam:DeleteRolePermissionsBoundary`).
+- **Lift SCPs**: if the credential reaches a principal in the management account of an organisation with `organizations:DetachPolicy` or `organizations:UpdatePolicy` at level L, its reach is recomputed with the SCPs of that organisation's member accounts ignored, capped at L, and merged in.
 
-Each reached node keeps its path as human-readable steps for the evidence.
+Where a store's verdict depends on an SCP and the management account is not in the snapshot, add a note saying so.
+
+Each reached node keeps its path as human-readable steps for the evidence. If the snapshot has more than one account, names in evidence include the account id.
 
 ## Destruction routes
 
-Two speeds: **fast** (can complete within 48 hours, including one-day lifecycle expiry) and **slow** (forced to wait: KMS deletion's 7 to 30 day window, or a lock shorter than `min_lock_days`, default 14). For every copy and credential we compute `fast` and `eventual` access; `eventual >= fast` always. "A or B" is max, "A and B" is min. Each action may use any principal the credential reaches.
+Two speeds: **fast** (can complete within 48 hours, including one-day lifecycle expiry) and **slow** (forced to wait: KMS deletion's 7 to 30 day window, or protection that ends in more than 48 hours but less than `min_lock_days`, default 14). Protection is always measured by the time *remaining* at `collected_at`, never by total length; one with no known end date counts as ending now. For every copy and credential we compute `fast` and `eventual` access; `eventual >= fast` always. "A or B" is max, "A and B" is min. Each action may use any principal the credential reaches.
 
 **Live data**
 - s3: any of `s3:DeleteObject`, `s3:PutObject`, `s3:DeleteObjectVersion` (on `bucket/*`), `s3:PutLifecycleConfiguration` (on the bucket).
 - rds: `rds:DeleteDBInstance`, and `rds:ModifyDBInstance` if deletion protection is on.
-- dynamodb: `dynamodb:DeleteTable` (and `dynamodb:UpdateTable` if protected), or any of `dynamodb:DeleteItem`, `dynamodb:PutItem`, `dynamodb:UpdateItem`, `dynamodb:BatchWriteItem`.
-- ebs: `ec2:DeleteVolume`.
+- dynamodb: `dynamodb:DeleteTable` (and `dynamodb:UpdateTable` if protected), or any of `dynamodb:DeleteItem`, `dynamodb:PutItem`, `dynamodb:UpdateItem`, `dynamodb:BatchWriteItem`, `dynamodb:PartiQLDelete`, `dynamodb:PartiQLUpdate`, `dynamodb:PartiQLInsert`.
+- ebs: `ec2:DeleteVolume`; `ec2:TerminateInstances` (any resource) is capped at MAYBE, because the volume may be set to be deleted with its instance.
 
 **Copies**
-- *S3 versions* (only if versioning is Enabled): `s3:DeleteObjectVersion` or `s3:PutLifecycleConfiguration`. With MFA delete, lifecycle is unavailable and `s3:DeleteObjectVersion` is capped at MAYBE. With Object Lock COMPLIANCE nobody can delete; if `days < min_lock_days` the route is slow. With GOVERNANCE, `s3:DeleteObjectVersion` **and** `s3:BypassGovernanceRetention` (both on `bucket/*`) are needed, or the slow route if `days < min_lock_days`; lifecycle does not remove locked versions.
-- *S3 replica*: the S3-versions rule applied to the destination bucket and its key. A destination outside the snapshot is an *unverified* copy: reported, but never counted as surviving.
-- *RDS automated backups* (`automated_backup_days > 0`): `rds:ModifyDBInstance` (retention 0), or the live delete route, or `rds:DeleteDBInstanceAutomatedBackup`. *Snapshots*: `rds:DeleteDBSnapshot` on the snapshot.
+- *S3 versions* (only if versioning is Enabled): `s3:DeleteObjectVersion` or `s3:PutLifecycleConfiguration`. With MFA delete, lifecycle is unavailable and `s3:DeleteObjectVersion` is capped at MAYBE. **Object Lock default retention protects each version only for a period after it was written**, so older versions may already be unlocked: without `all_locked_until`, both routes stay fast but are capped at MAYBE. With `all_locked_until`, they are blocked until then (fast, slow or NO by the time remaining). In GOVERNANCE mode, `s3:DeleteObjectVersion` **and** `s3:BypassGovernanceRetention` is always a fast route at full strength.
+- *S3 replica*: the S3-versions rule applied to the destination bucket and its key. Replication skips objects that existed before the rule, so unless `complete` is true every credential has at least a fast MAYBE. A destination outside the snapshot is an *unverified* copy: reported, but never counted as surviving.
+- *RDS automated backups* (`automated_backup_days > 0`): `rds:ModifyDBInstance` (retention 0), or the live delete route, or `rds:DeleteDBInstanceAutomatedBackup`. *Snapshots*: `rds:DeleteDBSnapshot` on the snapshot. Automated snapshots (`:snapshot:rds:`) are part of the automated backups, not separate copies.
 - *DynamoDB PITR*: `dynamodb:UpdateContinuousBackups`. (Deleting the table does not help an attacker: AWS keeps a 35-day system backup.) *Backups*: `dynamodb:DeleteBackup` on the backup.
-- *EBS snapshots*: `ec2:DeleteSnapshot`; governance lock also needs `ec2:UnlockSnapshot`; compliance lock blocks everyone, or is slow if it expires within `min_lock_days`. No expiry date on a lock means treat it as expiring now.
-- *AWS Backup recovery points* (matched by `resource_arn`, in any account): `backup:DeleteRecoveryPoint` or `backup:UpdateRecoveryPointLifecycle` on the recovery point, guarded by the vault policy. Locked with no `lock_date`, or one still in the future: also needs `backup:DeleteBackupVaultLockConfiguration` on the vault. Locked with `lock_date` in the past: nobody; slow if total retention (`delete_at - created_at`) is under `min_lock_days`.
+- *EBS snapshots*: `ec2:DeleteSnapshot`; governance lock also needs `ec2:UnlockSnapshot`; once a lock (either mode) ends, `ec2:DeleteSnapshot` alone suffices, fast or slow by the time remaining. A snapshot whose ARN is also a recovery point is only counted as the recovery point.
+- *AWS Backup recovery points* (matched by `resource_arn`, in any account): `backup:DeleteRecoveryPoint` or `backup:UpdateRecoveryPointLifecycle` on the recovery point, guarded by the vault policy. Locked with no `lock_date`, or one still in the future: also needs `backup:DeleteBackupVaultLockConfiguration` on the vault. Locked with `lock_date` in the past: nobody. In every vault, locked or not, a recovery point also *expires by itself* at `delete_at`, a route that needs no permission: fast if that is within 48 hours or already past, slow if within `min_lock_days`.
 
-**Encryption keys** (live data and every copy). Losing the key loses the data, *even if it is locked*. If the KMS key is customer-managed: `kms:ScheduleKeyDeletion` is a slow route; for `origin: EXTERNAL`, `kms:DeleteImportedKeyMaterial` is a fast one. AWS-managed keys cannot be deleted. A key ARN missing from the snapshot gives a slow MAYBE. Disabling a key is reversible and is not counted.
+**Encryption keys** (live data and every copy). Losing the key loses the data, *even if it is locked*. If the KMS key is customer-managed: `kms:ScheduleKeyDeletion` is a slow route; for `origin: EXTERNAL`, `kms:DeleteImportedKeyMaterial` is a fast one. AWS-managed keys (including any `alias/aws/...`) cannot be deleted. A key ARN missing from the snapshot gives a slow MAYBE. Disabling a key is reversible and is not counted.
 
 DynamoDB backups inherit the table's key. RDS automated backups use the instance's key.
 
@@ -139,15 +158,19 @@ For a credential and store: `fast` = min over live data and all verified copies;
 | `delayed` | else, some eventual >= MAYBE | possible, but there is a window of days to notice |
 | `survives` | none | no single credential can destroy every copy |
 
-A surviving store has a basis: `immutable` (some copy that no credential can destroy even eventually) or `permissions` (only the split of permissions protects it). A store with no verified copies is flagged `no_backup`. An account with data stores but no principals gets a snapshot warning, because its verdicts mean nothing. A surviving copy whose newest recovery date is over 35 days old adds a note.
+A surviving store has a basis: `immutable` (some copy withstands a hypothetical principal allowed to do everything with no SCP: a real lock holds, and no deletable key is involved) or `permissions` (only permissions or SCPs protect it, so a policy change could undo it). A store with no verified copies is flagged `no_backup`. A surviving copy whose newest recovery date is over 35 days old adds a note.
 
 ## Fixes
 
-Candidates: compliance-lock an existing vault that holds recovery points; versioning plus Object Lock COMPLIANCE 30 days on an S3 bucket; add a daily backup into a new compliance-locked vault (for rds and ebs the recovery point keeps the source key; for s3 and dynamodb it uses an AWS-managed key); an SCP denying `kms:ScheduleKeyDeletion` and `kms:DeleteImportedKeyMaterial` (only for `org_member: true`). Choose greedily by total severity removed (erasable 3, conditional 2, delayed 1, survives 0), re-analysing after each choice, until nothing improves. Every fix carries commands to review and a caution, because compliance locks cannot be undone. Where a key risk remains and SCPs are not available, advise an alert on `ScheduleKeyDeletion`.
+Candidates: compliance-lock an existing vault that holds recovery points; add a daily backup, kept 35 days, into a new compliance-locked vault (for rds and ebs the recovery point keeps the source key; for s3 and dynamodb it uses an AWS-managed key; for s3, versioning must be enabled first); an SCP denying `kms:ScheduleKeyDeletion` and `kms:DeleteImportedKeyMaterial` (only for `org_member: true`). S3 Object Lock is not offered as a fix, because default retention alone cannot protect older objects. Choose greedily by total severity removed (erasable 3, conditional 2, delayed 1, survives 0), re-analysing after each choice, until nothing improves. Every fix carries commands to review and a caution, because compliance locks cannot be undone. Where a key risk remains and SCPs are not available, advise an alert on `ScheduleKeyDeletion`.
+
+Planning must stay fast: a fix only affects the stores it touches, so re-analyse only those and reuse the rest. The result must equal a full re-analysis.
 
 ## Known limits
 
 - An SCP does not bind the management account, and nothing but immutability binds the account root user.
-- Object Lock default retention covers only objects written after it was set. Existing objects need S3 Batch Operations.
+- Only the commercial AWS partition is supported.
+- Object Lock default retention covers each object only for a period after it was written. The collector cannot see per-object retention, so such buckets are at best `conditional` unless the operator supplies `all_locked_until`.
+- Pass-role and code-hijack routes cover the services listed above, not every AWS service.
 - We assume that setting RDS backup retention to 0 deletes existing automated backups.
 - A snapshot describes one moment.

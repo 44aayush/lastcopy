@@ -1,0 +1,479 @@
+{
+  "schema_version": 1,
+  "collected_at": "2026-12-28T00:00:00Z",
+  "warnings": [],
+  "accounts": [
+    {
+      "account_id": "111111111111",
+      "name": "riverside-clinic-prod",
+      "org_member": true,
+      "scps": null,
+      "principals": [
+        {
+          "arn": "arn:aws:iam::111111111111:user/ci-deploy",
+          "type": "user",
+          "name": "ci-deploy",
+          "policies": [
+            {
+              "name": "ci-deploy-policy",
+              "arn": null,
+              "document": {
+                "Version": "2012-10-17",
+                "Statement": [
+                  {
+                    "Effect": "Allow",
+                    "Action": "sts:AssumeRole",
+                    "Resource": "arn:aws:iam::111111111111:role/ops-role"
+                  },
+                  {
+                    "Effect": "Allow",
+                    "Action": [
+                      "s3:PutObject",
+                      "s3:DeleteObject"
+                    ],
+                    "Resource": "arn:aws:s3:::website-assets/*"
+                  }
+                ]
+              }
+            }
+          ],
+          "boundary": null,
+          "trust": null,
+          "access_keys": 1,
+          "console_password": false,
+          "mfa": null
+        },
+        {
+          "arn": "arn:aws:iam::111111111111:role/ops-role",
+          "type": "role",
+          "name": "ops-role",
+          "policies": [
+            {
+              "name": "clinic-operations",
+              "arn": "arn:aws:iam::111111111111:policy/ClinicOperations",
+              "document": {
+                "Version": "2012-10-17",
+                "Statement": [
+                  {
+                    "Effect": "Allow",
+                    "Action": [
+                      "s3:*",
+                      "rds:*",
+                      "dynamodb:*",
+                      "backup:*",
+                      "kms:*",
+                      "ec2:Describe*"
+                    ],
+                    "Resource": "*"
+                  }
+                ]
+              }
+            }
+          ],
+          "boundary": null,
+          "trust": {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Principal": {
+                  "AWS": [
+                    "arn:aws:iam::111111111111:user/ci-deploy",
+                    "arn:aws:iam::111111111111:root"
+                  ]
+                },
+                "Action": "sts:AssumeRole"
+              }
+            ]
+          },
+          "access_keys": 0,
+          "console_password": false,
+          "mfa": null
+        },
+        {
+          "arn": "arn:aws:iam::111111111111:role/sso-admin",
+          "type": "role",
+          "name": "sso-admin",
+          "policies": [
+            {
+              "name": "AdministratorAccess",
+              "arn": "arn:aws:iam::aws:policy/AdministratorAccess",
+              "document": {
+                "Version": "2012-10-17",
+                "Statement": [
+                  {
+                    "Effect": "Allow",
+                    "Action": "*",
+                    "Resource": "*"
+                  }
+                ]
+              }
+            }
+          ],
+          "boundary": null,
+          "trust": {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Principal": {
+                  "Federated": "arn:aws:iam::111111111111:saml-provider/ClinicSSO"
+                },
+                "Action": "sts:AssumeRoleWithSAML"
+              }
+            ]
+          },
+          "access_keys": 0,
+          "console_password": false,
+          "mfa": null
+        },
+        {
+          "arn": "arn:aws:iam::111111111111:role/receptionist-app",
+          "type": "role",
+          "name": "receptionist-app",
+          "policies": [
+            {
+              "name": "receptionist-read",
+              "arn": null,
+              "document": {
+                "Version": "2012-10-17",
+                "Statement": [
+                  {
+                    "Effect": "Allow",
+                    "Action": [
+                      "dynamodb:GetItem",
+                      "dynamodb:Query",
+                      "dynamodb:Scan"
+                    ],
+                    "Resource": "arn:aws:dynamodb:us-east-1:111111111111:table/appointments"
+                  },
+                  {
+                    "Effect": "Allow",
+                    "Action": "s3:GetObject",
+                    "Resource": "arn:aws:s3:::website-assets/*"
+                  }
+                ]
+              }
+            }
+          ],
+          "boundary": null,
+          "trust": {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Principal": {
+                  "Service": "ec2.amazonaws.com"
+                },
+                "Action": "sts:AssumeRole"
+              }
+            ]
+          },
+          "access_keys": 0,
+          "console_password": false,
+          "mfa": null
+        },
+        {
+          "arn": "arn:aws:iam::111111111111:role/backup-operator",
+          "type": "role",
+          "name": "backup-operator",
+          "policies": [
+            {
+              "name": "backup-ops",
+              "arn": null,
+              "document": {
+                "Version": "2012-10-17",
+                "Statement": [
+                  {
+                    "Effect": "Allow",
+                    "Action": "backup:*",
+                    "Resource": "*"
+                  }
+                ]
+              }
+            }
+          ],
+          "boundary": null,
+          "trust": {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Principal": {
+                  "Service": "backup.amazonaws.com"
+                },
+                "Action": "sts:AssumeRole"
+              }
+            ]
+          },
+          "access_keys": 0,
+          "console_password": false,
+          "mfa": null
+        },
+        {
+          "arn": "arn:aws:iam::111111111111:role/readonly-auditor",
+          "type": "role",
+          "name": "readonly-auditor",
+          "policies": [
+            {
+              "name": "ReadOnlyAudit",
+              "arn": "arn:aws:iam::aws:policy/ReadOnlyAccess",
+              "document": {
+                "Version": "2012-10-17",
+                "Statement": [
+                  {
+                    "Effect": "Allow",
+                    "Action": [
+                      "s3:Get*",
+                      "s3:List*",
+                      "rds:Describe*",
+                      "dynamodb:Describe*",
+                      "backup:Describe*",
+                      "backup:List*",
+                      "kms:Describe*",
+                      "kms:List*"
+                    ],
+                    "Resource": "*"
+                  }
+                ]
+              }
+            }
+          ],
+          "boundary": null,
+          "trust": {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Principal": {
+                  "Federated": "arn:aws:iam::111111111111:saml-provider/ClinicSSO"
+                },
+                "Action": "sts:AssumeRoleWithSAML"
+              }
+            ]
+          },
+          "access_keys": 0,
+          "console_password": false,
+          "mfa": null
+        },
+        {
+          "arn": "arn:aws:iam::111111111111:role/xray-uploader",
+          "type": "role",
+          "name": "xray-uploader",
+          "policies": [
+            {
+              "name": "xray-put",
+              "arn": null,
+              "document": {
+                "Version": "2012-10-17",
+                "Statement": [
+                  {
+                    "Effect": "Allow",
+                    "Action": [
+                      "s3:PutObject",
+                      "s3:GetObject"
+                    ],
+                    "Resource": "arn:aws:s3:::xray-images/*"
+                  },
+                  {
+                    "Effect": "Allow",
+                    "Action": [
+                      "kms:GenerateDataKey",
+                      "kms:Decrypt"
+                    ],
+                    "Resource": "arn:aws:kms:us-east-1:111111111111:key/clinic-xray-cmk"
+                  }
+                ]
+              }
+            }
+          ],
+          "boundary": null,
+          "trust": {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Principal": {
+                  "Service": "lambda.amazonaws.com"
+                },
+                "Action": "sts:AssumeRole"
+              }
+            ]
+          },
+          "access_keys": 0,
+          "console_password": false,
+          "mfa": null
+        }
+      ],
+      "keys": [
+        {
+          "arn": "arn:aws:kms:us-east-1:111111111111:key/clinic-xray-cmk",
+          "manager": "CUSTOMER",
+          "origin": "AWS_KMS",
+          "policy": {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Principal": {
+                  "AWS": "arn:aws:iam::111111111111:root"
+                },
+                "Action": "kms:*",
+                "Resource": "*"
+              }
+            ]
+          }
+        }
+      ],
+      "vaults": [
+        {
+          "arn": "arn:aws:backup:us-east-1:111111111111:backup-vault:clinic-vault",
+          "name": "clinic-vault",
+          "locked": false,
+          "lock_date": null,
+          "min_retention_days": null,
+          "policy": null,
+          "recovery_points": [
+            {
+              "arn": "arn:aws:backup:us-east-1:111111111111:recovery-point:rp-patient-records-1",
+              "resource_arn": "arn:aws:rds:us-east-1:111111111111:db:patient-records",
+              "created_at": "2026-12-27T04:00:00Z",
+              "delete_at": "2027-01-26T04:00:00Z",
+              "kms_key_arn": null
+            }
+          ]
+        }
+      ],
+      "stores": [
+        {
+          "type": "rds",
+          "arn": "arn:aws:rds:us-east-1:111111111111:db:patient-records",
+          "name": "patient-records",
+          "kms_key_arn": null,
+          "deletion_protection": true,
+          "automated_backup_days": 7,
+          "automated_backup_arn": "arn:aws:rds:us-east-1:111111111111:auto-backup:ab-patient-records",
+          "snapshots": [
+            {
+              "arn": "arn:aws:rds:us-east-1:111111111111:snapshot:patient-records-2026-12-20",
+              "created_at": "2026-12-20T03:00:00Z",
+              "kms_key_arn": null
+            },
+            {
+              "arn": "arn:aws:rds:us-east-1:111111111111:snapshot:patient-records-2026-12-27",
+              "created_at": "2026-12-27T03:00:00Z",
+              "kms_key_arn": null
+            }
+          ]
+        },
+        {
+          "type": "dynamodb",
+          "arn": "arn:aws:dynamodb:us-east-1:111111111111:table/appointments",
+          "name": "appointments",
+          "kms_key_arn": null,
+          "deletion_protection": true,
+          "pitr": true,
+          "policy": null,
+          "backups": []
+        },
+        {
+          "type": "s3",
+          "arn": "arn:aws:s3:::xray-images",
+          "name": "xray-images",
+          "kms_key_arn": "arn:aws:kms:us-east-1:111111111111:key/clinic-xray-cmk",
+          "versioning": "Enabled",
+          "mfa_delete": false,
+          "object_lock": {
+            "mode": "COMPLIANCE",
+            "days": 30
+          },
+          "policy": null,
+          "replicates_to": []
+        },
+        {
+          "type": "s3",
+          "arn": "arn:aws:s3:::donor-archive",
+          "name": "donor-archive",
+          "kms_key_arn": null,
+          "versioning": "Enabled",
+          "mfa_delete": false,
+          "object_lock": {
+            "mode": "COMPLIANCE",
+            "days": 365
+          },
+          "policy": null,
+          "replicates_to": []
+        },
+        {
+          "type": "s3",
+          "arn": "arn:aws:s3:::website-assets",
+          "name": "website-assets",
+          "kms_key_arn": null,
+          "versioning": "Off",
+          "mfa_delete": false,
+          "object_lock": null,
+          "policy": null,
+          "replicates_to": []
+        }
+      ]
+    },
+    {
+      "account_id": "222222222222",
+      "name": "riverside-clinic-backup",
+      "org_member": true,
+      "scps": null,
+      "principals": [
+        {
+          "arn": "arn:aws:iam::222222222222:role/backup-vault-admin",
+          "type": "role",
+          "name": "backup-vault-admin",
+          "policies": [
+            {
+              "name": "backup-vault-full",
+              "arn": null,
+              "document": {
+                "Version": "2012-10-17",
+                "Statement": [
+                  {
+                    "Effect": "Allow",
+                    "Action": "backup:*",
+                    "Resource": "*"
+                  }
+                ]
+              }
+            }
+          ],
+          "boundary": null,
+          "trust": {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Principal": {
+                  "AWS": "arn:aws:iam::222222222222:root"
+                },
+                "Action": "sts:AssumeRole"
+              }
+            ]
+          },
+          "access_keys": 0,
+          "console_password": false,
+          "mfa": null
+        }
+      ],
+      "keys": [],
+      "vaults": [
+        {
+          "arn": "arn:aws:backup:us-east-1:222222222222:backup-vault:dr-archive-vault",
+          "name": "dr-archive-vault",
+          "locked": true,
+          "lock_date": "2026-11-01T00:00:00Z",
+          "min_retention_days": 30,
+          "policy": null,
+          "recovery_points": []
+        }
+      ],
+      "stores": []
+    }
+  ]
+}
