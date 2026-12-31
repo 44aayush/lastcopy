@@ -16,6 +16,7 @@ from lastcopy.iam import (
     wildcard_match,
 )
 from lastcopy.model import Policy, Principal, Snapshot
+from lastcopy.org import IDENTITY_CENTER, STACKSETS, OrgMap
 
 
 @dataclass(frozen=True)
@@ -63,6 +64,14 @@ _PASS_ROLE_SERVICES: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = 
         "cloudformation.amazonaws.com",
         "CloudFormation",
         (("cloudformation:CreateStack", "arn:aws:cloudformation:*:{acct}:stack/*"),),
+    ),
+    (
+        "cloudformation.amazonaws.com",
+        "CloudFormation StackSets",
+        (
+            ("cloudformation:CreateStackSet", "arn:aws:cloudformation:*:{acct}:stackset/*"),
+            ("cloudformation:CreateStackInstances", "arn:aws:cloudformation:*:{acct}:stackset/*"),
+        ),
     ),
     (
         "ecs-tasks.amazonaws.com",
@@ -333,6 +342,110 @@ def _combine_steps(steps_x: tuple[str, ...], steps_y: tuple[str, ...], final: st
 
 _Settled = dict[tuple[str, bool, bool, bool], tuple[Access, tuple[str, ...]]]
 
+# (principal ARN, elevated, denies removed, boundary removed, access, step)
+_Edge = tuple[str, bool, bool, bool, Access, str]
+# (principal ARN whose permissions change, access, step)
+_Target = tuple[str, Access, str]
+# (access, action that gives it)
+_Option = tuple[Access, str]
+
+_TAKEOVER_ACTIONS = ("iam:CreateAccessKey", "iam:CreateLoginProfile", "iam:UpdateLoginProfile")
+_GROUP_ELEVATION_ACTIONS = ("iam:PutGroupPolicy", "iam:AttachGroupPolicy")
+_ELEVATION_ACTIONS = (
+    "iam:PutUserPolicy",
+    "iam:AttachUserPolicy",
+    "iam:PutRolePolicy",
+    "iam:AttachRolePolicy",
+    *_GROUP_ELEVATION_ACTIONS,
+    "iam:AddUserToGroup",
+    "iam:CreatePolicyVersion",
+    "iam:SetDefaultPolicyVersion",
+)
+_DENY_REMOVAL_ACTIONS = (
+    "iam:DetachUserPolicy",
+    "iam:DeleteUserPolicy",
+    "iam:PutUserPolicy",
+    "iam:DetachRolePolicy",
+    "iam:DeleteRolePolicy",
+    "iam:PutRolePolicy",
+    "iam:RemoveUserFromGroup",
+    "iam:DeleteGroupPolicy",
+    "iam:DetachGroupPolicy",
+    "iam:PutGroupPolicy",
+    "iam:CreatePolicyVersion",
+)
+_BOUNDARY_REMOVAL_ACTIONS = (
+    "iam:DeleteUserPermissionsBoundary",
+    "iam:PutUserPermissionsBoundary",
+    "iam:DeleteRolePermissionsBoundary",
+    "iam:PutRolePermissionsBoundary",
+    "iam:CreatePolicyVersion",
+    "iam:SetDefaultPolicyVersion",
+)
+
+_SSO_ROLE_PATH = ":role/aws-reserved/sso.amazonaws.com/"
+_PERMISSION_SETS = "arn:aws:sso:::permissionSet/*"
+_DIRECTORY_ACTIONS = (
+    "identitystore:CreateGroupMembership",
+    "sso-directory:AddMemberToGroup",
+    "sso-directory:UpdatePassword",
+)
+_SET_GRANT_ACTIONS = (
+    "sso:PutInlinePolicyToPermissionSet",
+    "sso:AttachManagedPolicyToPermissionSet",
+    "sso:AttachCustomerManagedPolicyReferenceToPermissionSet",
+)
+_SET_INLINE_ACTIONS = (
+    "sso:PutInlinePolicyToPermissionSet",
+    "sso:DeleteInlinePolicyFromPermissionSet",
+)
+_SET_DETACH_ACTIONS = (
+    "sso:DetachManagedPolicyFromPermissionSet",
+    "sso:DetachCustomerManagedPolicyReferenceFromPermissionSet",
+)
+_SET_BOUNDARY_ACTIONS = (
+    "sso:DeletePermissionsBoundaryFromPermissionSet",
+    "sso:PutPermissionsBoundaryToPermissionSet",
+)
+
+
+@dataclass(frozen=True)
+class _Actor:
+    """A reached principal together with the changes already made to its permissions."""
+
+    principal: Principal
+    elevated: bool
+    denies_removed: bool
+    boundary_removed: bool
+    ignore_scps: bool
+
+    def gains_nothing_from(self, y: Principal) -> bool:
+        """True if y is this same principal, unchanged. A changed one can still reset itself."""
+        changed = self.elevated or self.denies_removed or self.boundary_removed
+        return y.arn == self.principal.arn and not changed
+
+
+@dataclass(frozen=True)
+class _GroupOptions:
+    """Ways to elevate a user through groups that do not depend on the user."""
+
+    unknown_groups: _Option
+    join_and_edit: _Option
+    join: _Option
+
+
+def _edge(arn: str, access: Access, step: str) -> _Edge:
+    return arn, False, False, False, access, step
+
+
+def _stronger(current: _Option, candidate: _Option) -> _Option:
+    """The candidate if it gives strictly more access, else the current option."""
+    return candidate if candidate[0] > current[0] else current
+
+
+def _is_customer_managed(policy_arn: str | None) -> bool:
+    return policy_arn is not None and not policy_arn.startswith("arn:aws:iam::aws:policy/")
+
 
 def _merge_lift_steps(lift_steps: tuple[str, ...], path_steps: tuple[str, ...]) -> tuple[str, ...]:
     seen = set(lift_steps)
@@ -345,6 +458,8 @@ class _ReachGraph:
     def __init__(self, snapshot: Snapshot, evaluator: Evaluator) -> None:
         self.evaluator = evaluator
         self.multi_account = len(snapshot.accounts) > 1
+        self.org = OrgMap(snapshot)
+        self.sso_roles: list[Principal] = []
         self.start_principals: list[Principal] = []
         self.by_arn: dict[str, Principal] = {}
         self.syn_by_acct: dict[str, Principal] = {}
@@ -368,6 +483,8 @@ class _ReachGraph:
                 if _is_service_linked(p.arn):
                     continue
                 self.by_arn[p.arn] = p
+                if p.type == "role" and _SSO_ROLE_PATH in p.arn:
+                    self.sso_roles.append(p)
                 if not _is_control_plane_only_role(p):
                     self.start_principals.append(p)
                 deny_pols = tuple(
@@ -410,17 +527,9 @@ class _ReachGraph:
                 if short_arn != p.arn and short_arn in self._direct_roles:
                     self._direct_roles.setdefault(p.arn, []).extend(self._direct_roles[short_arn])
 
-        self._adj_cache: dict[
-            tuple[str, bool, bool, bool, bool], list[tuple[str, bool, bool, bool, Access, str]]
-        ] = {}
-        self._elev_cache: dict[
-            tuple[str, bool, bool, bool, bool], list[tuple[str, Access, str]]
-        ] = {}
-        self._deny_rem_cache: dict[
-            tuple[str, bool, bool, bool, bool], list[tuple[str, Access, str]]
-        ] = {}
-        self._bnd_rem_cache: dict[
-            tuple[str, bool, bool, bool, bool], list[tuple[str, Access, str]]
+        self._outgoing_cache: dict[
+            tuple[str, bool, bool, bool, bool],
+            tuple[list[_Edge], list[_Target], list[_Target], list[_Target]],
         ] = {}
         self._id_action_cache: dict[tuple[str, str], bool] = {}
 
@@ -441,157 +550,103 @@ class _ReachGraph:
             self._id_action_cache[key] = res
         return res
 
-    def _become_admin_edge(
+    def _could(self, x: _Actor, action: str) -> bool:
+        return self._could_id(x.principal, action, x.elevated)
+
+    def _can(
         self,
-        x: Principal,
-        elev_x: bool,
-        denies_x: bool,
-        bnd_x: bool,
-        ignore_scps: bool,
-    ) -> tuple[Access, str]:
-        if _is_synthetic_admin(x):
+        x: _Actor,
+        action: str,
+        arn: str,
+        *,
+        kind: str = "other",
+        any_resource: bool = False,
+    ) -> Access:
+        """Access for x on a resource of its own account that has no resource policy."""
+        if not self._could(x, action):
+            return Access.NO
+        return self._evaluate(
+            x,
+            action,
+            Resource(
+                arn=arn,
+                account_id=x.principal.account_id,
+                policy=None,
+                kind=kind,
+                any_resource=any_resource,
+            ),
+        )
+
+    def _evaluate(self, x: _Actor, action: str, resource: Resource) -> Access:
+        return self.evaluator.access(
+            x.principal,
+            action,
+            resource,
+            elevated=x.elevated,
+            ignore_scps=x.ignore_scps,
+            denies_removed=x.denies_removed,
+            boundary_removed=x.boundary_removed,
+        )
+
+    def _best(
+        self,
+        x: _Actor,
+        actions: tuple[str, ...],
+        arn: str,
+        *,
+        kind: str = "other",
+        any_resource: bool = False,
+        cap: Access = Access.YES,
+    ) -> _Option:
+        """The strongest of several actions on one resource; the first wins a tie."""
+        best: _Option = (Access.NO, "")
+        for action in actions:
+            acc = min(cap, self._can(x, action, arn, kind=kind, any_resource=any_resource))
+            best = _stronger(best, (acc, action))
+            if best[0] == cap:
+                break
+        return best
+
+    def _become_admin_edge(self, x: _Actor) -> _Option:
+        """How surely x can hold a new, unrestricted admin in its own account."""
+        p = x.principal
+        if _is_synthetic_admin(p):
             return Access.NO, ""
-        acct = x.account_id
-        x_lbl = self._label(x)
+        acct = p.account_id
+        x_lbl = self._label(p)
 
         # Principal with all three permission-changing flags effectively set becomes account admin.
-        has_denies = bool(self._deny_pols_by_arn.get(x.arn))
-        if elev_x and (denies_x or not has_denies) and (bnd_x or x.boundary is None):
+        has_denies = bool(self._deny_pols_by_arn.get(p.arn))
+        if (
+            x.elevated
+            and (x.denies_removed or not has_denies)
+            and (x.boundary_removed or p.boundary is None)
+        ):
             return Access.YES, f"{x_lbl} becomes new admin in {acct}"
 
-        best_acc = Access.NO
-        best_step = ""
-
-        # Path 1: create user + attach/put user policy + create access key or login profile
-        has_cred = self._could_id(x, "iam:CreateAccessKey", elev_x) or self._could_id(
-            x, "iam:CreateLoginProfile", elev_x
-        )
-        if (
-            self._could_id(x, "iam:CreateUser", elev_x)
-            and (
-                self._could_id(x, "iam:AttachUserPolicy", elev_x)
-                or self._could_id(x, "iam:PutUserPolicy", elev_x)
-            )
-            and has_cred
+        users = f"arn:aws:iam::{acct}:user/*"
+        roles = f"arn:aws:iam::{acct}:role/*"
+        user_acc = self._can(x, "iam:CreateUser", users, any_resource=True)
+        for actions in (
+            ("iam:AttachUserPolicy", "iam:PutUserPolicy"),
+            ("iam:CreateAccessKey", "iam:CreateLoginProfile"),
         ):
-            user_res = Resource(
-                arn=f"arn:aws:iam::{acct}:user/*",
-                account_id=acct,
-                policy=None,
-                kind="other",
-                any_resource=True,
+            if user_acc > Access.NO:
+                user_acc = min(user_acc, self._best(x, actions, users, any_resource=True)[0])
+        role_acc = Access.NO
+        if user_acc < Access.YES:
+            role_acc = self._can(x, "iam:CreateRole", roles, kind="role", any_resource=True)
+        if role_acc > Access.NO:
+            attach = ("iam:AttachRolePolicy", "iam:PutRolePolicy")
+            role_acc = min(
+                role_acc, self._best(x, attach, roles, kind="role", any_resource=True)[0]
             )
-            c_acc = self.evaluator.access(
-                x,
-                "iam:CreateUser",
-                user_res,
-                elevated=elev_x,
-                ignore_scps=ignore_scps,
-                denies_removed=denies_x,
-                boundary_removed=bnd_x,
-            )
-            if c_acc > Access.NO:
-                p_acc = max(
-                    self.evaluator.access(
-                        x,
-                        "iam:AttachUserPolicy",
-                        user_res,
-                        elevated=elev_x,
-                        ignore_scps=ignore_scps,
-                        denies_removed=denies_x,
-                        boundary_removed=bnd_x,
-                    ),
-                    self.evaluator.access(
-                        x,
-                        "iam:PutUserPolicy",
-                        user_res,
-                        elevated=elev_x,
-                        ignore_scps=ignore_scps,
-                        denies_removed=denies_x,
-                        boundary_removed=bnd_x,
-                    ),
-                )
-                if p_acc > Access.NO:
-                    k_acc = Access.NO
-                    if self._could_id(x, "iam:CreateAccessKey", elev_x):
-                        k_acc = self.evaluator.access(
-                            x,
-                            "iam:CreateAccessKey",
-                            user_res,
-                            elevated=elev_x,
-                            ignore_scps=ignore_scps,
-                            denies_removed=denies_x,
-                            boundary_removed=bnd_x,
-                        )
-                    if k_acc < Access.YES and self._could_id(x, "iam:CreateLoginProfile", elev_x):
-                        k_acc = max(
-                            k_acc,
-                            self.evaluator.access(
-                                x,
-                                "iam:CreateLoginProfile",
-                                user_res,
-                                elevated=elev_x,
-                                ignore_scps=ignore_scps,
-                                denies_removed=denies_x,
-                                boundary_removed=bnd_x,
-                            ),
-                        )
-                    u_acc = min(c_acc, p_acc, k_acc)
-                    if u_acc > best_acc:
-                        best_acc = u_acc
-                        best_step = f"{x_lbl} creates new admin in {acct}"
 
-        # Path 2: create role + attach/put role policy
-        if best_acc < Access.YES and (
-            self._could_id(x, "iam:CreateRole", elev_x)
-            and (
-                self._could_id(x, "iam:AttachRolePolicy", elev_x)
-                or self._could_id(x, "iam:PutRolePolicy", elev_x)
-            )
-        ):
-            role_res = Resource(
-                arn=f"arn:aws:iam::{acct}:role/*",
-                account_id=acct,
-                policy=None,
-                kind="role",
-                any_resource=True,
-            )
-            c_acc = self.evaluator.access(
-                x,
-                "iam:CreateRole",
-                role_res,
-                elevated=elev_x,
-                ignore_scps=ignore_scps,
-                denies_removed=denies_x,
-                boundary_removed=bnd_x,
-            )
-            if c_acc > Access.NO:
-                p_acc = max(
-                    self.evaluator.access(
-                        x,
-                        "iam:AttachRolePolicy",
-                        role_res,
-                        elevated=elev_x,
-                        ignore_scps=ignore_scps,
-                        denies_removed=denies_x,
-                        boundary_removed=bnd_x,
-                    ),
-                    self.evaluator.access(
-                        x,
-                        "iam:PutRolePolicy",
-                        role_res,
-                        elevated=elev_x,
-                        ignore_scps=ignore_scps,
-                        denies_removed=denies_x,
-                        boundary_removed=bnd_x,
-                    ),
-                )
-                r_acc = min(c_acc, p_acc)
-                if r_acc > best_acc:
-                    best_acc = r_acc
-                    best_step = f"{x_lbl} creates new admin in {acct} via iam:CreateRole"
-
-        return best_acc, best_step
+        if role_acc > user_acc:
+            return role_acc, f"{x_lbl} creates new admin in {acct} via iam:CreateRole"
+        if user_acc > Access.NO:
+            return user_acc, f"{x_lbl} creates new admin in {acct}"
+        return Access.NO, ""
 
     def _build_node_edges(
         self,
@@ -600,913 +655,516 @@ class _ReachGraph:
         denies_x: bool,
         bnd_x: bool,
         ignore_scps: bool,
-    ) -> tuple[
-        list[tuple[str, bool, bool, bool, Access, str]],
-        list[tuple[str, Access, str]],
-        list[tuple[str, Access, str]],
-        list[tuple[str, Access, str]],
-    ]:
-        edges: list[tuple[str, bool, bool, bool, Access, str]] = []
-        elev_targets: list[tuple[str, Access, str]] = []
-        deny_rem_targets: list[tuple[str, Access, str]] = []
-        bnd_rem_targets: list[tuple[str, Access, str]] = []
-        x_lbl = self._label(x)
-        is_syn = _is_synthetic_admin(x)
+    ) -> tuple[list[_Edge], list[_Target], list[_Target], list[_Target]]:
+        actor = _Actor(x, elev_x, denies_x, bnd_x, ignore_scps)
+        edges: list[_Edge] = []
 
-        # 0. Become account admin (condensed: if YES, synthetic admin handles same-account & root edges)
-        syn_acc, syn_step = self._become_admin_edge(x, elev_x, denies_x, bnd_x, ignore_scps)
+        syn_acc, syn_step = self._become_admin_edge(actor)
         if syn_acc > Access.NO:
-            edges.append((self.syn_by_acct[x.account_id].arn, False, False, False, syn_acc, syn_step))
+            edges.append(_edge(self.syn_by_acct[x.account_id].arn, syn_acc, syn_step))
+        edges += self._assume_role_edges(actor, surely_admin=syn_acc == Access.YES)
 
-        # 1. AssumeRole (same-account and cross-account)
-        candidate_roles: dict[str, Principal] = {}
-        for r in self._direct_roles.get(x.arn, ()):
-            candidate_roles[r.arn] = r
-        if is_syn or syn_acc < Access.YES:
-            for r in self._star_roles:
-                candidate_roles[r.arn] = r
-            if self._could_id(x, "sts:AssumeRole", elev_x):
-                for r in self._account_root_roles.get(x.account_id, ()):
-                    candidate_roles[r.arn] = r
+        # The new admin node covers every other route of an actor that surely becomes one.
+        if syn_acc == Access.YES:
+            return edges, [], [], []
 
-        for role in candidate_roles.values():
-            if role.arn == x.arn and not (elev_x or denies_x or bnd_x):
+        edges += self._user_takeover_edges(actor)
+        edges += self._trust_rewrite_edges(actor)
+        edges += self._pass_role_edges(actor)
+        edges += self._hijack_edges(actor)
+        edges += self._register_administrator_edges(actor)
+        edges += self._stackset_edges(actor)
+        edges += self._identity_center_edges(actor)
+        elevated, denies, boundaries = self._permission_set_targets(actor)
+        return (
+            edges,
+            self._elevation_targets(actor) + elevated,
+            self._deny_removal_targets(actor) + denies,
+            self._boundary_removal_targets(actor) + boundaries,
+        )
+
+    def _assume_role_edges(self, x: _Actor, *, surely_admin: bool) -> list[_Edge]:
+        """Same-account and cross-account sts:AssumeRole."""
+        p = x.principal
+        candidates = {r.arn: r for r in self._direct_roles.get(p.arn, ())}
+        if not surely_admin:
+            candidates.update((r.arn, r) for r in self._star_roles)
+            if self._could(x, "sts:AssumeRole"):
+                candidates.update((r.arn, r) for r in self._account_root_roles.get(p.account_id, ()))
+
+        edges: list[_Edge] = []
+        for role in candidates.values():
+            if x.gains_nothing_from(role):
                 continue
-            acc = self.evaluator.access(
+            # No pre-filter: a trust policy can admit a caller that has no policy of its own.
+            acc = self._evaluate(
                 x,
                 "sts:AssumeRole",
                 Resource(arn=role.arn, account_id=role.account_id, policy=role.trust, kind="role"),
-                elevated=elev_x,
-                ignore_scps=ignore_scps,
-                denies_removed=denies_x,
-                boundary_removed=bnd_x,
             )
             if acc > Access.NO:
                 edges.append(
-                    (role.arn, False, False, False, acc, f"{x_lbl} assumes {self._label(role)}")
+                    _edge(role.arn, acc, f"{self._label(p)} assumes {self._label(role)}")
                 )
+        return edges
 
-        # If x becomes account admin at YES, synthetic_admin(x.account_id) covers all
-        # same-account takeover, trust rewrite, pass-role, hijack, and permission-change edges.
-        if not is_syn and syn_acc == Access.YES:
-            return edges, elev_targets, deny_rem_targets, bnd_rem_targets
+    def _user_takeover_edges(self, x: _Actor) -> list[_Edge]:
+        """New credentials for an existing user."""
+        actions = tuple(a for a in _TAKEOVER_ACTIONS if self._could(x, a))
+        if not actions:
+            return []
+        x_lbl = self._label(x.principal)
+        edges: list[_Edge] = []
+        for user in self.users_by_acct.get(x.principal.account_id, ()):
+            if x.gains_nothing_from(user):
+                continue
+            acc, act = self._best(x, actions, user.arn)
+            if acc > Access.NO:
+                step = f"{x_lbl} takes over {self._label(user)} via {act}"
+                edges.append(_edge(user.arn, acc, step))
+        return edges
 
-        acct_users = self.users_by_acct.get(x.account_id, ())
-        acct_roles = self.roles_by_acct.get(x.account_id, ())
+    def _trust_rewrite_edges(self, x: _Actor) -> list[_Edge]:
+        """Change who may assume a role."""
+        action = "iam:UpdateAssumeRolePolicy"
+        if not self._could(x, action):
+            return []
+        x_lbl = self._label(x.principal)
+        edges: list[_Edge] = []
+        for role in self.roles_by_acct.get(x.principal.account_id, ()):
+            if x.gains_nothing_from(role):
+                continue
+            acc = self._can(x, action, role.arn, kind="role")
+            if acc > Access.NO:
+                step = f"{x_lbl} rewrites trust of {self._label(role)} via {action}"
+                edges.append(_edge(role.arn, acc, step))
+        return edges
 
-        # 2. Take over a user (same account)
-        takeover_actions = [
-            act
-            for act in ("iam:CreateAccessKey", "iam:CreateLoginProfile", "iam:UpdateLoginProfile")
-            if self._could_id(x, act, elev_x)
-        ]
-        if takeover_actions:
-            for user in acct_users:
-                if user.arn == x.arn and not (elev_x or denies_x or bnd_x):
-                    continue
-                best_acc = Access.NO
-                best_act = ""
-                for act in takeover_actions:
-                    acc = self.evaluator.access(
-                        x,
-                        act,
-                        Resource(arn=user.arn, account_id=user.account_id, policy=None, kind="other"),
-                        elevated=elev_x,
-                        ignore_scps=ignore_scps,
-                        denies_removed=denies_x,
-                        boundary_removed=bnd_x,
-                    )
-                    if acc > best_acc:
-                        best_acc = acc
-                        best_act = act
-                        if best_acc == Access.YES:
-                            break
-                if best_acc > Access.NO:
-                    edges.append(
-                        (
-                            user.arn,
-                            False,
-                            False,
-                            False,
-                            best_acc,
-                            f"{x_lbl} takes over {self._label(user)} via {best_act}",
-                        )
-                    )
-
-        # 3. Rewrite trust (same account)
-        if self._could_id(x, "iam:UpdateAssumeRolePolicy", elev_x):
-            for role in acct_roles:
-                if role.arn == x.arn and not (elev_x or denies_x or bnd_x):
-                    continue
-                acc = self.evaluator.access(
-                    x,
-                    "iam:UpdateAssumeRolePolicy",
-                    Resource(arn=role.arn, account_id=role.account_id, policy=None, kind="role"),
-                    elevated=elev_x,
-                    ignore_scps=ignore_scps,
-                    denies_removed=denies_x,
-                    boundary_removed=bnd_x,
+    def _pass_role_edges(self, x: _Actor) -> list[_Edge]:
+        """Start new code or infrastructure that runs as a role."""
+        if not self._could(x, "iam:PassRole"):
+            return []
+        acct = x.principal.account_id
+        services: list[tuple[str, str, Access]] = []
+        for svc_dom, svc_label, reqs in _PASS_ROLE_SERVICES:
+            svc_acc = Access.YES
+            for act, res_tmpl in reqs:
+                svc_acc = min(
+                    svc_acc, self._can(x, act, res_tmpl.format(acct=acct), any_resource=True)
                 )
-                if acc > Access.NO:
-                    edges.append(
-                        (
-                            role.arn,
-                            False,
-                            False,
-                            False,
-                            acc,
-                            f"{x_lbl} rewrites trust of {self._label(role)} via iam:UpdateAssumeRolePolicy",
-                        )
-                    )
-
-        # 4. Pass role (same account)
-        if self._could_id(x, "iam:PassRole", elev_x):
-            svc_pass_access: dict[str, tuple[str, Access]] = {}
-            for svc_dom, svc_label, reqs in _PASS_ROLE_SERVICES:
-                if not all(self._could_id(x, act, elev_x) for act, _ in reqs):
-                    continue
-                svc_acc = Access.YES
-                for act, res_tmpl in reqs:
-                    a = self.evaluator.access(
-                        x,
-                        act,
-                        Resource(
-                            arn=res_tmpl.format(acct=x.account_id),
-                            account_id=x.account_id,
-                            policy=None,
-                            kind="other",
-                            any_resource=True,
-                        ),
-                        elevated=elev_x,
-                        ignore_scps=ignore_scps,
-                        denies_removed=denies_x,
-                        boundary_removed=bnd_x,
-                    )
-                    svc_acc = min(svc_acc, a)
-                    if svc_acc == Access.NO:
-                        break
-                if svc_acc > Access.NO:
-                    svc_pass_access[svc_dom] = (svc_label, svc_acc)
-
-            if svc_pass_access:
-                for role in acct_roles:
-                    if role.arn == x.arn and not (elev_x or denies_x or bnd_x):
-                        continue
-                    trusts = self._service_trusts.get(role.arn)
-                    if not trusts:
-                        continue
-                    best_svc_acc = Access.NO
-                    best_svc_label = ""
-                    for svc_dom, (svc_label, svc_acc) in svc_pass_access.items():
-                        t_acc = trusts.get(svc_dom, Access.NO)
-                        if t_acc == Access.NO:
-                            continue
-                        cand = min(svc_acc, t_acc)
-                        if cand > best_svc_acc:
-                            best_svc_acc = cand
-                            best_svc_label = svc_label
-                    if best_svc_acc == Access.NO:
-                        continue
-                    pass_acc = self.evaluator.access(
-                        x,
-                        "iam:PassRole",
-                        Resource(arn=role.arn, account_id=role.account_id, policy=None, kind="role"),
-                        elevated=elev_x,
-                        ignore_scps=ignore_scps,
-                        denies_removed=denies_x,
-                        boundary_removed=bnd_x,
-                    )
-                    total = min(pass_acc, best_svc_acc)
-                    if total > Access.NO:
-                        edges.append(
-                            (
-                                role.arn,
-                                False,
-                                False,
-                                False,
-                                total,
-                                f"{x_lbl} passes {self._label(role)} to {best_svc_label}",
-                            )
-                        )
-
-        # 5. Hijack running code (same account, always MAYBE)
-        svc_hijack_access: dict[str, tuple[str, Access]] = {}
-        for svc_dom, action_specs in _HIJACK_SERVICES:
-            best_h_acc = Access.NO
-            best_h_act = ""
-            for act, res_tmpls in action_specs:
-                if not self._could_id(x, act, elev_x):
-                    continue
-                for res_tmpl in res_tmpls:
-                    a = self.evaluator.access(
-                        x,
-                        act,
-                        Resource(
-                            arn=res_tmpl.format(acct=x.account_id),
-                            account_id=x.account_id,
-                            policy=None,
-                            kind="other",
-                            any_resource=True,
-                        ),
-                        elevated=elev_x,
-                        ignore_scps=ignore_scps,
-                        denies_removed=denies_x,
-                        boundary_removed=bnd_x,
-                    )
-                    if a > best_h_acc:
-                        best_h_acc = a
-                        best_h_act = act
-            if best_h_acc > Access.NO:
-                svc_hijack_access[svc_dom] = (best_h_act, min(Access.MAYBE, best_h_acc))
-
-        if svc_hijack_access:
-            for role in acct_roles:
-                if role.arn == x.arn and not (elev_x or denies_x or bnd_x):
-                    continue
-                trusts = self._service_trusts.get(role.arn)
-                if not trusts:
-                    continue
-                best_acc = Access.NO
-                best_act = ""
-                for svc_dom, (act, h_acc) in svc_hijack_access.items():
-                    t_acc = trusts.get(svc_dom, Access.NO)
-                    if t_acc == Access.NO:
-                        continue
-                    cand = min(h_acc, t_acc)
-                    if cand > best_acc:
-                        best_acc = cand
-                        best_act = act
-                if best_acc > Access.NO:
-                    edges.append(
-                        (
-                            role.arn,
-                            False,
-                            False,
-                            False,
-                            best_acc,
-                            f"{x_lbl} hijacks {self._label(role)} via {best_act}",
-                        )
-                    )
-
-        # 6. Flag 1: elevated (same account)
-        user_elev_acts = [
-            act
-            for act in ("iam:PutUserPolicy", "iam:AttachUserPolicy")
-            if self._could_id(x, act, elev_x)
-        ]
-        role_elev_acts = [
-            act
-            for act in ("iam:PutRolePolicy", "iam:AttachRolePolicy")
-            if self._could_id(x, act, elev_x)
-        ]
-        grp_elev_acts = [
-            act
-            for act in ("iam:PutGroupPolicy", "iam:AttachGroupPolicy")
-            if self._could_id(x, act, elev_x)
-        ]
-        can_add_grp = self._could_id(x, "iam:AddUserToGroup", elev_x)
-        can_create_ver = self._could_id(x, "iam:CreatePolicyVersion", elev_x)
-        can_set_def_ver = self._could_id(x, "iam:SetDefaultPolicyVersion", elev_x)
-
-        grp_star_res = Resource(
-            arn=f"arn:aws:iam::{x.account_id}:group/*",
-            account_id=x.account_id,
-            policy=None,
-            kind="other",
-        )
-        grp_any_res = Resource(
-            arn=f"arn:aws:iam::{x.account_id}:group/*",
-            account_id=x.account_id,
-            policy=None,
-            kind="other",
+                if svc_acc == Access.NO:
+                    break
+            if svc_acc > Access.NO:
+                services.append((svc_dom, svc_label, svc_acc))
+        # Updating a StackSet also needs iam:PassRole. MAYBE, because one has to exist already.
+        update = self._can(
+            x,
+            "cloudformation:UpdateStackSet",
+            f"arn:aws:cloudformation:*:{acct}:stackset/*",
             any_resource=True,
         )
-
-        if (
-            user_elev_acts
-            or role_elev_acts
-            or grp_elev_acts
-            or can_add_grp
-            or can_create_ver
-            or can_set_def_ver
-        ):
-            null_grp_acc = Access.NO
-            null_grp_act = ""
-            if grp_elev_acts:
-                for act in grp_elev_acts:
-                    a = min(
-                        Access.MAYBE,
-                        self.evaluator.access(
-                            x,
-                            act,
-                            grp_star_res,
-                            elevated=elev_x,
-                            ignore_scps=ignore_scps,
-                            denies_removed=denies_x,
-                            boundary_removed=bnd_x,
-                        ),
-                    )
-                    if a > null_grp_acc:
-                        null_grp_acc = a
-                        null_grp_act = act
-
-            add_full_acc = (
-                self.evaluator.access(
-                    x,
-                    "iam:AddUserToGroup",
-                    grp_any_res,
-                    elevated=elev_x,
-                    ignore_scps=ignore_scps,
-                    denies_removed=denies_x,
-                    boundary_removed=bnd_x,
-                )
-                if can_add_grp
-                else Access.NO
+        if update > Access.NO:
+            services.append(
+                ("cloudformation.amazonaws.com", "an existing StackSet", Access.MAYBE)
             )
-            add_put_grp_acc = Access.NO
-            add_put_grp_act = ""
-            if add_full_acc > Access.NO and grp_elev_acts:
-                for act in grp_elev_acts:
-                    a = self.evaluator.access(
-                        x,
-                        act,
-                        grp_any_res,
-                        elevated=elev_x,
-                        ignore_scps=ignore_scps,
-                        denies_removed=denies_x,
-                        boundary_removed=bnd_x,
-                    )
-                    cand = min(add_full_acc, a)
-                    if cand > add_put_grp_acc:
-                        add_put_grp_acc = cand
-                        add_put_grp_act = f"iam:AddUserToGroup + {act}"
-                        if add_put_grp_acc == Access.YES:
-                            break
-            add_grp_acc = min(Access.MAYBE, add_full_acc)
 
-            for y in (*acct_users, *acct_roles):
-                if y.arn == x.arn and elev_x:
+        edges: list[_Edge] = []
+        for role, svc_acc, svc_label in self._roles_run_by(x, services):
+            total = min(svc_acc, self._can(x, "iam:PassRole", role.arn, kind="role"))
+            if total > Access.NO:
+                step = f"{self._label(x.principal)} passes {self._label(role)} to {svc_label}"
+                edges.append(_edge(role.arn, total, step))
+        return edges
+
+    def _hijack_edges(self, x: _Actor) -> list[_Edge]:
+        """Change code that already runs. Always MAYBE: we do not know which role it uses."""
+        acct = x.principal.account_id
+        services: list[tuple[str, str, Access]] = []
+        for svc_dom, action_specs in _HIJACK_SERVICES:
+            best: _Option = (Access.NO, "")
+            for act, res_tmpls in action_specs:
+                for res_tmpl in res_tmpls:
+                    acc = self._can(x, act, res_tmpl.format(acct=acct), any_resource=True)
+                    best = _stronger(best, (acc, act))
+            if best[0] > Access.NO:
+                services.append((svc_dom, best[1], min(Access.MAYBE, best[0])))
+
+        edges: list[_Edge] = []
+        for role, acc, act in self._roles_run_by(x, services):
+            step = f"{self._label(x.principal)} hijacks {self._label(role)} via {act}"
+            edges.append(_edge(role.arn, acc, step))
+        return edges
+
+    def _roles_run_by(
+        self, x: _Actor, services: list[tuple[str, str, Access]]
+    ) -> list[tuple[Principal, Access, str]]:
+        """Roles of x's account that trust one of (service, name, access), with the best of them."""
+        if not services:
+            return []
+        out: list[tuple[Principal, Access, str]] = []
+        for role in self.roles_by_acct.get(x.principal.account_id, ()):
+            trusts = self._service_trusts.get(role.arn)
+            if not trusts or x.gains_nothing_from(role):
+                continue
+            best: _Option = (Access.NO, "")
+            for svc_dom, name, svc_acc in services:
+                best = _stronger(best, (min(svc_acc, trusts.get(svc_dom, Access.NO)), name))
+            if best[0] > Access.NO:
+                out.append((role, *best))
+        return out
+
+    def _elevation_targets(self, x: _Actor) -> list[_Target]:
+        """Principals of the same account that x can give full permissions."""
+        if not any(self._could(x, a) for a in _ELEVATION_ACTIONS):
+            return []
+        acct = x.principal.account_id
+        any_group = f"arn:aws:iam::{acct}:group/*"
+        add_acc = self._can(x, "iam:AddUserToGroup", any_group, any_resource=True)
+        put_acc, put_act = self._best(
+            x, _GROUP_ELEVATION_ACTIONS, any_group, any_resource=True, cap=add_acc
+        )
+        groups = _GroupOptions(
+            unknown_groups=self._best(
+                x, _GROUP_ELEVATION_ACTIONS, any_group, cap=Access.MAYBE
+            ),
+            join_and_edit=(put_acc, f"iam:AddUserToGroup + {put_act}"),
+            join=(min(Access.MAYBE, add_acc), "iam:AddUserToGroup"),
+        )
+
+        targets: list[_Target] = []
+        for y in (*self.users_by_acct.get(acct, ()), *self.roles_by_acct.get(acct, ())):
+            if y.arn == x.principal.arn and x.elevated:
+                continue
+            acc, act = self._elevate_option(x, y, groups)
+            if acc > Access.NO:
+                step = f"{self._label(x.principal)} elevates {self._target_label(x, y)} via {act}"
+                targets.append((y.arn, acc, step))
+        return targets
+
+    def _elevate_option(self, x: _Actor, y: Principal, groups: _GroupOptions) -> _Option:
+        is_user = y.type == "user"
+        best = (
+            self._best(x, ("iam:PutUserPolicy", "iam:AttachUserPolicy"), y.arn)
+            if is_user
+            else self._best(x, ("iam:PutRolePolicy", "iam:AttachRolePolicy"), y.arn, kind="role")
+        )
+        if best[0] == Access.YES:
+            return best
+        if is_user:
+            if y.groups is None:
+                best = _stronger(best, groups.unknown_groups)
+            for g_arn in y.groups or ():
+                best = _stronger(best, self._best(x, _GROUP_ELEVATION_ACTIONS, g_arn))
+            best = _stronger(best, groups.join_and_edit)
+        for action, cap in (
+            ("iam:CreatePolicyVersion", Access.YES),
+            ("iam:SetDefaultPolicyVersion", Access.MAYBE),
+        ):
+            if best[0] >= cap or not self._could(x, action):
+                continue
+            for pol in y.policies:
+                if _is_customer_managed(pol.arn):
+                    best = _stronger(best, self._best(x, (action,), pol.arn, cap=cap))
+        return _stronger(best, groups.join) if is_user else best
+
+    def _deny_removal_targets(self, x: _Actor) -> list[_Target]:
+        """Principals of the same account whose identity-side denies x can remove."""
+        deny_ps = self._deny_principals_by_acct.get(x.principal.account_id, ())
+        if not deny_ps or not any(self._could(x, a) for a in _DENY_REMOVAL_ACTIONS):
+            return []
+        any_group = f"arn:aws:iam::{x.principal.account_id}:group/*"
+        any_grp, _ = self._best(
+            x,
+            ("iam:RemoveUserFromGroup", "iam:DeleteGroupPolicy", "iam:DetachGroupPolicy"),
+            any_group,
+            any_resource=True,
+            cap=Access.MAYBE,
+        )
+        any_grp_inline, _ = _stronger(
+            (any_grp, ""),
+            self._best(
+                x, ("iam:PutGroupPolicy",), any_group, any_resource=True, cap=Access.MAYBE
+            ),
+        )
+
+        targets: list[_Target] = []
+        for y in deny_ps:
+            if y.arn == x.principal.arn and x.denies_removed:
+                continue
+            total = Access.YES
+            acts_used: list[str] = []
+            for pol in self._deny_pols_by_arn[y.arn]:
+                if y.type == "role":
+                    acc, act = self._remove_role_deny(x, y, pol)
+                else:
+                    acc, act = self._remove_user_deny(x, y, pol, any_grp, any_grp_inline)
+                total = min(total, acc)
+                if total == Access.NO:
+                    break
+                if act not in acts_used:
+                    acts_used.append(act)
+            if total > Access.NO:
+                whose = (
+                    "removes own denies"
+                    if y.arn == x.principal.arn
+                    else f"removes denies on {self._label(y)}"
+                )
+                step = f"{self._label(x.principal)} {whose} via {' + '.join(acts_used)}"
+                targets.append((y.arn, total, step))
+        return targets
+
+    def _new_version_option(self, x: _Actor, pol: Policy) -> _Option:
+        if not _is_customer_managed(pol.arn):
+            return Access.NO, ""
+        return self._best(x, ("iam:CreatePolicyVersion",), pol.arn)
+
+    def _remove_role_deny(self, x: _Actor, y: Principal, pol: Policy) -> _Option:
+        if pol.arn is None:
+            return self._best(x, ("iam:DeleteRolePolicy", "iam:PutRolePolicy"), y.arn, kind="role")
+        return _stronger(
+            self._best(x, ("iam:DetachRolePolicy",), y.arn, kind="role"),
+            self._new_version_option(x, pol),
+        )
+
+    def _remove_user_deny(
+        self,
+        x: _Actor,
+        y: Principal,
+        pol: Policy,
+        any_grp: Access,
+        any_grp_inline: Access,
+    ) -> _Option:
+        if pol.arn is None:
+            if "/" not in pol.name:
+                return self._best(x, ("iam:DeleteUserPolicy", "iam:PutUserPolicy"), y.arn)
+            # The collector names a group's inline policy "group/policy".
+            gname = pol.name.split("/", 1)[0]
+            for g_arn in y.groups or ():
+                if g_arn.rsplit("/", 1)[-1] == gname:
+                    return self._best(
+                        x,
+                        ("iam:RemoveUserFromGroup", "iam:DeleteGroupPolicy", "iam:PutGroupPolicy"),
+                        g_arn,
+                    )
+            return any_grp_inline, "iam:RemoveUserFromGroup"
+
+        best = self._new_version_option(x, pol)
+        detach = self._can(x, "iam:DetachUserPolicy", y.arn)
+        if y.groups is None:
+            # Attached to the user, or to a group that was not collected.
+            unclear = min(Access.MAYBE, max(detach, any_grp))
+            return _stronger(best, (unclear, "iam:DetachUserPolicy"))
+        if not y.groups:
+            return _stronger(best, (detach, "iam:DetachUserPolicy"))
+
+        leave_all = min(
+            self._best(x, ("iam:RemoveUserFromGroup", "iam:DetachGroupPolicy"), g_arn)[0]
+            for g_arn in y.groups
+        )
+        best = _stronger(
+            best, (min(detach, leave_all), "iam:DetachUserPolicy + iam:RemoveUserFromGroup")
+        )
+        likelier = "iam:DetachUserPolicy" if detach >= leave_all else "iam:RemoveUserFromGroup"
+        return _stronger(best, (min(Access.MAYBE, max(detach, leave_all)), likelier))
+
+    def _boundary_removal_targets(self, x: _Actor) -> list[_Target]:
+        """Principals of the same account whose permissions boundary x can remove."""
+        bnd_ps = self._bnd_principals_by_acct.get(x.principal.account_id, ())
+        if not bnd_ps or not any(self._could(x, a) for a in _BOUNDARY_REMOVAL_ACTIONS):
+            return []
+        any_policy = f"arn:aws:iam::{x.principal.account_id}:policy/*"
+        unknown_policy = self._best(
+            x,
+            ("iam:CreatePolicyVersion", "iam:SetDefaultPolicyVersion"),
+            any_policy,
+            any_resource=True,
+            cap=Access.MAYBE,
+        )
+
+        targets: list[_Target] = []
+        for y in bnd_ps:
+            if y.arn == x.principal.arn and x.boundary_removed:
+                continue
+            kind, noun = ("other", "User") if y.type == "user" else ("role", "Role")
+            best = self._best(
+                x,
+                (f"iam:Delete{noun}PermissionsBoundary", f"iam:Put{noun}PermissionsBoundary"),
+                y.arn,
+                kind=kind,
+            )
+            if y.boundary_arn is None:
+                best = _stronger(best, unknown_policy)
+            elif _is_customer_managed(y.boundary_arn):
+                best = _stronger(best, self._best(x, ("iam:CreatePolicyVersion",), y.boundary_arn))
+                best = _stronger(
+                    best,
+                    self._best(
+                        x, ("iam:SetDefaultPolicyVersion",), y.boundary_arn, cap=Access.MAYBE
+                    ),
+                )
+            if best[0] > Access.NO:
+                whose = (
+                    "removes own permissions boundary"
+                    if y.arn == x.principal.arn
+                    else f"removes permissions boundary on {self._label(y)}"
+                )
+                step = f"{self._label(x.principal)} {whose} via {best[1]}"
+                targets.append((y.arn, best[0], step))
+        return targets
+
+    def _register_administrator_edges(self, x: _Actor) -> list[_Edge]:
+        """Hand organisation-wide power to an account the attacker controls.
+
+        MAYBE, because we do not check that the attacker has one. They could invite their own.
+        """
+        acct = x.principal.account_id
+        action = "organizations:RegisterDelegatedAdministrator"
+        if not self.org.is_management(acct) or not self._can(x, action, "*", any_resource=True):
+            return []
+        x_lbl = self._label(x.principal)
+        return [
+            _edge(
+                syn.arn,
+                Access.MAYBE,
+                f"{x_lbl} registers a delegated administrator to become {syn.name}",
+            )
+            for target, syn in self.syn_by_acct.items()
+            if target != acct and self.org.administers(acct, STACKSETS, target) > Access.NO
+        ]
+
+    def _stackset_edges(self, x: _Actor) -> list[_Edge]:
+        """Stacks deployed into member accounts, where they run with full permissions."""
+        acct = x.principal.account_id
+        stacksets = f"arn:aws:cloudformation:*:{acct}:stackset/*"
+
+        def can(action: str) -> Access:
+            return self._can(x, action, stacksets, any_resource=True)
+
+        # Changing an existing StackSet only helps where one is already deployed.
+        deploy = max(
+            min(can("cloudformation:CreateStackSet"), can("cloudformation:CreateStackInstances")),
+            min(Access.MAYBE, can("cloudformation:UpdateStackSet")),
+        )
+        if deploy == Access.NO:
+            return []
+
+        enabled = self.org.service_enabled(acct, STACKSETS)
+        service_acc = Access.YES if enabled else Access.NO
+        if not enabled and self.org.is_management(acct):
+            trust_acc = self._can(x, "organizations:EnableAWSServiceAccess", "*", any_resource=True)
+            service_acc = min(
+                can("cloudformation:ActivateOrganizationsAccess"), max(Access.MAYBE, trust_acc)
+            )
+        if enabled is None:
+            service_acc = max(Access.MAYBE, service_acc)
+
+        edges: list[_Edge] = []
+        for target, syn in self.syn_by_acct.items():
+            # AWS never deploys these stacks to the management account.
+            if self.org.is_management(target) or syn is x.principal:
+                continue
+            acc = min(deploy, service_acc, self.org.administers(acct, STACKSETS, target))
+            if acc > Access.NO:
+                step = f"{self._label(x.principal)} deploys {syn.name} via CloudFormation StackSets"
+                edges.append(_edge(syn.arn, acc, step))
+        return edges
+
+    def _identity_center_reach(self, x: _Actor, target: str) -> Access:
+        """Whether x's account can edit and assign permission sets in a target account."""
+        acct = x.principal.account_id
+        if self.org.is_management(target) and not self.org.is_management(acct):
+            return Access.NO
+        return self.org.administers(acct, IDENTITY_CENTER, target)
+
+    def _identity_center_edges(self, x: _Actor) -> list[_Edge]:
+        """Sign-in access through IAM Identity Center.
+
+        MAYBE at best: the attacker needs a directory user to sign in as, and we cannot see
+        whether the directory is managed in AWS or elsewhere.
+        """
+        x_lbl = self._label(x.principal)
+        edges: list[_Edge] = []
+        if self._could(x, "sso:CreateAccountAssignment"):
+            for target, syn in self.syn_by_acct.items():
+                reach = self._identity_center_reach(x, target)
+                if reach == Access.NO or syn is x.principal:
                     continue
-                best_acc = Access.NO
-                best_act = ""
-                acts = user_elev_acts if y.type == "user" else role_elev_acts
-                kind = "other" if y.type == "user" else "role"
-                for act in acts:
-                    acc = self.evaluator.access(
+                acc = min(
+                    Access.MAYBE,
+                    reach,
+                    *(
+                        self._can(x, "sso:CreateAccountAssignment", arn, any_resource=True)
+                        for arn in (
+                            f"arn:aws:sso:::account/{target}",
+                            _PERMISSION_SETS,
+                            "arn:aws:sso:::instance/*",
+                        )
+                    ),
+                )
+                if acc > Access.NO:
+                    step = f"{x_lbl} assigns {syn.name} via IAM Identity Center"
+                    edges.append(_edge(syn.arn, acc, step))
+
+        sign_in = max(self._can(x, a, "*", any_resource=True) for a in _DIRECTORY_ACTIONS)
+        if sign_in > Access.NO:
+            for role in self.sso_roles:
+                # A delegated administrator can also change groups that open the management account.
+                reach = self.org.administers(
+                    x.principal.account_id, IDENTITY_CENTER, role.account_id
+                )
+                if reach > Access.NO and not x.gains_nothing_from(role):
+                    step = f"{x_lbl} signs in as {self._label(role)} via IAM Identity Center"
+                    edges.append(_edge(role.arn, Access.MAYBE, step))
+        return edges
+
+    def _permission_set_targets(
+        self, x: _Actor
+    ) -> tuple[list[_Target], list[_Target], list[_Target]]:
+        """Changes to Identity Center roles made by editing the permission set behind them."""
+        elevated: list[_Target] = []
+        denies: list[_Target] = []
+        boundaries: list[_Target] = []
+        # Not any_resource: we do not know which permission set belongs to which role.
+        provision = self._can(x, "sso:ProvisionPermissionSet", _PERMISSION_SETS)
+        if provision == Access.NO:
+            return elevated, denies, boundaries
+
+        x_lbl = self._label(x.principal)
+        for role in self.sso_roles:
+            cap = min(provision, self._identity_center_reach(x, role.account_id))
+            if cap == Access.NO:
+                continue
+            is_self = role.arn == x.principal.arn
+            lbl = self._target_label(x, role)
+
+            acc, act = self._best(x, _SET_GRANT_ACTIONS, _PERMISSION_SETS, cap=cap)
+            if acc > Access.NO and not (is_self and x.elevated):
+                elevated.append((role.arn, acc, f"{x_lbl} elevates {lbl} via {act}"))
+
+            deny_pols = self._deny_pols_by_arn[role.arn]
+            if deny_pols and not (is_self and x.denies_removed):
+                acc = min(
+                    self._best(
                         x,
-                        act,
-                        Resource(arn=y.arn, account_id=y.account_id, policy=None, kind=kind),
-                        elevated=elev_x,
-                        ignore_scps=ignore_scps,
-                        denies_removed=denies_x,
-                        boundary_removed=bnd_x,
-                    )
-                    if acc > best_acc:
-                        best_acc = acc
-                        best_act = act
-                        if best_acc == Access.YES:
-                            break
-
-                if best_acc < Access.YES and y.type == "user" and grp_elev_acts:
-                    if y.groups is None:
-                        if null_grp_acc > best_acc:
-                            best_acc = null_grp_acc
-                            best_act = null_grp_act
-                    else:
-                        for g_arn in y.groups:
-                            g_res = Resource(
-                                arn=g_arn, account_id=y.account_id, policy=None, kind="other"
-                            )
-                            for act in grp_elev_acts:
-                                acc = self.evaluator.access(
-                                    x,
-                                    act,
-                                    g_res,
-                                    elevated=elev_x,
-                                    ignore_scps=ignore_scps,
-                                    denies_removed=denies_x,
-                                    boundary_removed=bnd_x,
-                                )
-                                if acc > best_acc:
-                                    best_acc = acc
-                                    best_act = act
-                                    if best_acc == Access.YES:
-                                        break
-                            if best_acc == Access.YES:
-                                break
-
-                if best_acc < Access.YES and y.type == "user" and add_put_grp_acc > best_acc:
-                    best_acc = add_put_grp_acc
-                    best_act = add_put_grp_act
-
-                if best_acc < Access.YES and can_create_ver:
-                    for pol in y.policies:
-                        if pol.arn is None or pol.arn.startswith("arn:aws:iam::aws:policy/"):
-                            continue
-                        acc = self.evaluator.access(
-                            x,
-                            "iam:CreatePolicyVersion",
-                            Resource(
-                                arn=pol.arn,
-                                account_id=y.account_id,
-                                policy=None,
-                                kind="other",
-                            ),
-                            elevated=elev_x,
-                            ignore_scps=ignore_scps,
-                            denies_removed=denies_x,
-                            boundary_removed=bnd_x,
-                        )
-                        if acc > best_acc:
-                            best_acc = acc
-                            best_act = "iam:CreatePolicyVersion"
-                            if best_acc == Access.YES:
-                                break
-
-                if best_acc == Access.NO and can_set_def_ver:
-                    for pol in y.policies:
-                        if pol.arn is None or pol.arn.startswith("arn:aws:iam::aws:policy/"):
-                            continue
-                        acc = min(
-                            Access.MAYBE,
-                            self.evaluator.access(
-                                x,
-                                "iam:SetDefaultPolicyVersion",
-                                Resource(
-                                    arn=pol.arn,
-                                    account_id=y.account_id,
-                                    policy=None,
-                                    kind="other",
-                                ),
-                                elevated=elev_x,
-                                ignore_scps=ignore_scps,
-                                denies_removed=denies_x,
-                                boundary_removed=bnd_x,
-                            ),
-                        )
-                        if acc > best_acc:
-                            best_acc = acc
-                            best_act = "iam:SetDefaultPolicyVersion"
-
-                if best_acc == Access.NO and y.type == "user" and add_grp_acc > Access.NO:
-                    best_acc = add_grp_acc
-                    best_act = "iam:AddUserToGroup"
-
-                if best_acc > Access.NO:
-                    if y.arn == x.arn:
-                        step = f"{x_lbl} elevates self via {best_act}"
-                    else:
-                        step = f"{x_lbl} elevates {self._label(y)} via {best_act}"
-                    elev_targets.append((y.arn, best_acc, step))
-
-        # 7. Flag 2: denies_removed (same account)
-        deny_ps = self._deny_principals_by_acct.get(x.account_id, ())
-        if deny_ps:
-            can_det_u = self._could_id(x, "iam:DetachUserPolicy", elev_x)
-            can_del_u = self._could_id(x, "iam:DeleteUserPolicy", elev_x)
-            can_put_u = self._could_id(x, "iam:PutUserPolicy", elev_x)
-            can_det_r = self._could_id(x, "iam:DetachRolePolicy", elev_x)
-            can_del_r = self._could_id(x, "iam:DeleteRolePolicy", elev_x)
-            can_put_r = self._could_id(x, "iam:PutRolePolicy", elev_x)
-            can_rem_g = self._could_id(x, "iam:RemoveUserFromGroup", elev_x)
-            can_del_gp = self._could_id(x, "iam:DeleteGroupPolicy", elev_x)
-            can_det_gp = self._could_id(x, "iam:DetachGroupPolicy", elev_x)
-            can_put_gp = self._could_id(x, "iam:PutGroupPolicy", elev_x)
-            if (
-                can_det_u
-                or can_del_u
-                or can_put_u
-                or can_det_r
-                or can_del_r
-                or can_put_r
-                or can_rem_g
-                or can_del_gp
-                or can_det_gp
-                or can_put_gp
-                or can_create_ver
-            ):
-                any_grp_rem = Access.NO
-                for act in ("iam:RemoveUserFromGroup", "iam:DeleteGroupPolicy", "iam:DetachGroupPolicy"):
-                    if self._could_id(x, act, elev_x):
-                        a = min(
-                            Access.MAYBE,
-                            self.evaluator.access(
-                                x,
-                                act,
-                                grp_any_res,
-                                elevated=elev_x,
-                                ignore_scps=ignore_scps,
-                                denies_removed=denies_x,
-                                boundary_removed=bnd_x,
-                            ),
-                        )
-                        if a > any_grp_rem:
-                            any_grp_rem = a
-
-                any_grp_inline_rem = any_grp_rem
-                if can_put_gp and any_grp_inline_rem < Access.MAYBE:
-                    a = min(
-                        Access.MAYBE,
-                        self.evaluator.access(
-                            x,
-                            "iam:PutGroupPolicy",
-                            grp_any_res,
-                            elevated=elev_x,
-                            ignore_scps=ignore_scps,
-                            denies_removed=denies_x,
-                            boundary_removed=bnd_x,
-                        ),
-                    )
-                    if a > any_grp_inline_rem:
-                        any_grp_inline_rem = a
-
-                for y in deny_ps:
-                    if y.arn == x.arn and denies_x:
-                        continue
-                    deny_pols = self._deny_pols_by_arn[y.arn]
-                    y_res = Resource(
-                        arn=y.arn,
-                        account_id=y.account_id,
-                        policy=None,
-                        kind="role" if y.type == "role" else "other",
-                    )
-                    total_acc = Access.YES
-                    acts_used: list[str] = []
-
-                    det_u_cached: Access | None = None
-                    del_u_cached: Access | None = None
-                    det_r_cached: Access | None = None
-                    del_r_cached: Access | None = None
-                    all_grps_rem_cached: Access | None = None
-
-                    def _det_u() -> Access:
-                        nonlocal det_u_cached
-                        if det_u_cached is None:
-                            det_u_cached = (
-                                self.evaluator.access(
-                                    x,
-                                    "iam:DetachUserPolicy",
-                                    y_res,
-                                    elevated=elev_x,
-                                    ignore_scps=ignore_scps,
-                                    denies_removed=denies_x,
-                                    boundary_removed=bnd_x,
-                                )
-                                if can_det_u
-                                else Access.NO
-                            )
-                        return det_u_cached
-
-                    def _del_u() -> tuple[Access, str]:
-                        nonlocal del_u_cached
-                        if del_u_cached is None:
-                            best_a = Access.NO
-                            best_s = ""
-                            for act in ("iam:DeleteUserPolicy", "iam:PutUserPolicy"):
-                                if (can_del_u if act == "iam:DeleteUserPolicy" else can_put_u):
-                                    ua = self.evaluator.access(
-                                        x,
-                                        act,
-                                        y_res,
-                                        elevated=elev_x,
-                                        ignore_scps=ignore_scps,
-                                        denies_removed=denies_x,
-                                        boundary_removed=bnd_x,
-                                    )
-                                    if ua > best_a:
-                                        best_a = ua
-                                        best_s = act
-                                        if best_a == Access.YES:
-                                            break
-                            del_u_cached = (best_a, best_s)  # type: ignore[assignment]
-                        return del_u_cached  # type: ignore[return-value]
-
-                    def _det_r() -> Access:
-                        nonlocal det_r_cached
-                        if det_r_cached is None:
-                            det_r_cached = (
-                                self.evaluator.access(
-                                    x,
-                                    "iam:DetachRolePolicy",
-                                    y_res,
-                                    elevated=elev_x,
-                                    ignore_scps=ignore_scps,
-                                    denies_removed=denies_x,
-                                    boundary_removed=bnd_x,
-                                )
-                                if can_det_r
-                                else Access.NO
-                            )
-                        return det_r_cached
-
-                    def _del_r() -> tuple[Access, str]:
-                        nonlocal del_r_cached
-                        if del_r_cached is None:
-                            best_a = Access.NO
-                            best_s = ""
-                            for act in ("iam:DeleteRolePolicy", "iam:PutRolePolicy"):
-                                if (can_del_r if act == "iam:DeleteRolePolicy" else can_put_r):
-                                    ra = self.evaluator.access(
-                                        x,
-                                        act,
-                                        y_res,
-                                        elevated=elev_x,
-                                        ignore_scps=ignore_scps,
-                                        denies_removed=denies_x,
-                                        boundary_removed=bnd_x,
-                                    )
-                                    if ra > best_a:
-                                        best_a = ra
-                                        best_s = act
-                                        if best_a == Access.YES:
-                                            break
-                            del_r_cached = (best_a, best_s)  # type: ignore[assignment]
-                        return del_r_cached  # type: ignore[return-value]
-
-                    def _grp_act(g_arn: str, inline_kind: bool) -> tuple[Access, str]:
-                        g_res = Resource(
-                            arn=g_arn, account_id=y.account_id, policy=None, kind="other"
-                        )
-                        best_ga = Access.NO
-                        best_act = ""
-                        acts_to_try = (
-                            ("iam:RemoveUserFromGroup", "iam:DeleteGroupPolicy", "iam:PutGroupPolicy")
-                            if inline_kind
-                            else ("iam:RemoveUserFromGroup", "iam:DetachGroupPolicy")
-                        )
-                        for act in acts_to_try:
-                            if self._could_id(x, act, elev_x):
-                                ga = self.evaluator.access(
-                                    x,
-                                    act,
-                                    g_res,
-                                    elevated=elev_x,
-                                    ignore_scps=ignore_scps,
-                                    denies_removed=denies_x,
-                                    boundary_removed=bnd_x,
-                                )
-                                if ga > best_ga:
-                                    best_ga = ga
-                                    best_act = act
-                                    if best_ga == Access.YES:
-                                        break
-                        return best_ga, best_act
-
-                    def _all_grps_rem() -> Access:
-                        nonlocal all_grps_rem_cached
-                        if all_grps_rem_cached is None:
-                            if not y.groups:
-                                all_grps_rem_cached = Access.NO
-                            else:
-                                acc_all = Access.YES
-                                for g_arn in y.groups:
-                                    ga, _ = _grp_act(g_arn, False)
-                                    acc_all = min(acc_all, ga)
-                                    if acc_all == Access.NO:
-                                        break
-                                all_grps_rem_cached = acc_all
-                        return all_grps_rem_cached
-
-                    for pol in deny_pols:
-                        pol_acc = Access.NO
-                        pol_act = ""
-                        cpv_acc = Access.NO
-                        if (
-                            can_create_ver
-                            and pol.arn is not None
-                            and not pol.arn.startswith("arn:aws:iam::aws:policy/")
-                        ):
-                            cpv_acc = self.evaluator.access(
-                                x,
-                                "iam:CreatePolicyVersion",
-                                Resource(
-                                    arn=pol.arn,
-                                    account_id=y.account_id,
-                                    policy=None,
-                                    kind="other",
-                                ),
-                                elevated=elev_x,
-                                ignore_scps=ignore_scps,
-                                denies_removed=denies_x,
-                                boundary_removed=bnd_x,
-                            )
-
-                        if y.type == "role":
-                            if pol.arn is None:
-                                del_acc, del_act_name = _del_r()
-                                if del_acc > pol_acc:
-                                    pol_acc = del_acc
-                                    pol_act = del_act_name
-                            else:
-                                det_acc = _det_r()
-                                if det_acc >= cpv_acc:
-                                    pol_acc = det_acc
-                                    pol_act = "iam:DetachRolePolicy"
-                                else:
-                                    pol_acc = cpv_acc
-                                    pol_act = "iam:CreatePolicyVersion"
-                        else:
-                            # user
-                            if pol.arn is None and "/" in pol.name:
-                                gname = pol.name.split("/", 1)[0]
-                                matched_g = next(
-                                    (g for g in (y.groups or ()) if g.rsplit("/", 1)[-1] == gname),
-                                    None,
-                                )
-                                if y.groups is not None and matched_g is not None:
-                                    ga, g_act_name = _grp_act(matched_g, True)
-                                    if ga > pol_acc:
-                                        pol_acc = ga
-                                        pol_act = g_act_name
-                                else:
-                                    if any_grp_inline_rem > pol_acc:
-                                        pol_acc = any_grp_inline_rem
-                                        pol_act = "iam:RemoveUserFromGroup"
-                            elif pol.arn is None:
-                                del_acc, del_act_name = _del_u()
-                                if del_acc > pol_acc:
-                                    pol_acc = del_acc
-                                    pol_act = del_act_name
-                            else:
-                                if cpv_acc > pol_acc:
-                                    pol_acc = cpv_acc
-                                    pol_act = "iam:CreatePolicyVersion"
-                                if y.groups == []:
-                                    du = _det_u()
-                                    if du > pol_acc:
-                                        pol_acc = du
-                                        pol_act = "iam:DetachUserPolicy"
-                                elif y.groups:
-                                    du = _det_u()
-                                    agr = _all_grps_rem()
-                                    both = min(du, agr)
-                                    if both > pol_acc:
-                                        pol_acc = both
-                                        pol_act = "iam:DetachUserPolicy + iam:RemoveUserFromGroup"
-                                    unclear = min(Access.MAYBE, max(du, agr))
-                                    if unclear > pol_acc:
-                                        pol_acc = unclear
-                                        pol_act = (
-                                            "iam:DetachUserPolicy"
-                                            if du >= agr
-                                            else "iam:RemoveUserFromGroup"
-                                        )
-                                else:
-                                    # groups is None: could be user-attached or from uncollected group
-                                    unclear = min(Access.MAYBE, max(_det_u(), any_grp_rem))
-                                    if unclear > pol_acc:
-                                        pol_acc = unclear
-                                        pol_act = "iam:DetachUserPolicy"
-
-                        total_acc = min(total_acc, pol_acc)
-                        if pol_act and pol_act not in acts_used:
-                            acts_used.append(pol_act)
-                        if total_acc == Access.NO:
-                            break
-
-                    if total_acc > Access.NO:
-                        act_str = " + ".join(acts_used)
-                        step = (
-                            f"{x_lbl} removes own denies via {act_str}"
-                            if y.arn == x.arn
-                            else f"{x_lbl} removes denies on {self._label(y)} via {act_str}"
-                        )
-                        deny_rem_targets.append((y.arn, total_acc, step))
-
-        # 8. Flag 3: boundary_removed (same account)
-        bnd_ps = self._bnd_principals_by_acct.get(x.account_id, ())
-        if bnd_ps:
-            bnd_u_acts = [
-                act
-                for act in ("iam:DeleteUserPermissionsBoundary", "iam:PutUserPermissionsBoundary")
-                if self._could_id(x, act, elev_x)
-            ]
-            bnd_r_acts = [
-                act
-                for act in ("iam:DeleteRolePermissionsBoundary", "iam:PutRolePermissionsBoundary")
-                if self._could_id(x, act, elev_x)
-            ]
-            if bnd_u_acts or bnd_r_acts or can_create_ver or can_set_def_ver:
-                any_pol_res = Resource(
-                    arn=f"arn:aws:iam::{x.account_id}:policy/*",
-                    account_id=x.account_id,
-                    policy=None,
-                    kind="other",
-                    any_resource=True,
+                        _SET_INLINE_ACTIONS if pol.arn is None else _SET_DETACH_ACTIONS,
+                        _PERMISSION_SETS,
+                        cap=cap,
+                    )[0]
+                    for pol in deny_pols
                 )
-                any_pol_cpv = (
-                    min(
-                        Access.MAYBE,
-                        self.evaluator.access(
-                            x,
-                            "iam:CreatePolicyVersion",
-                            any_pol_res,
-                            elevated=elev_x,
-                            ignore_scps=ignore_scps,
-                            denies_removed=denies_x,
-                            boundary_removed=bnd_x,
-                        ),
-                    )
-                    if can_create_ver
-                    else Access.NO
-                )
-                any_pol_sdv = (
-                    min(
-                        Access.MAYBE,
-                        self.evaluator.access(
-                            x,
-                            "iam:SetDefaultPolicyVersion",
-                            any_pol_res,
-                            elevated=elev_x,
-                            ignore_scps=ignore_scps,
-                            denies_removed=denies_x,
-                            boundary_removed=bnd_x,
-                        ),
-                    )
-                    if can_set_def_ver
-                    else Access.NO
-                )
+                if acc > Access.NO:
+                    step = f"{x_lbl} removes denies on {lbl} via IAM Identity Center"
+                    denies.append((role.arn, acc, step))
 
-                for y in bnd_ps:
-                    if y.arn == x.arn and bnd_x:
-                        continue
-                    best_acc = Access.NO
-                    best_act = ""
-                    acts = bnd_u_acts if y.type == "user" else bnd_r_acts
-                    kind = "other" if y.type == "user" else "role"
-                    for act in acts:
-                        acc = self.evaluator.access(
-                            x,
-                            act,
-                            Resource(arn=y.arn, account_id=y.account_id, policy=None, kind=kind),
-                            elevated=elev_x,
-                            ignore_scps=ignore_scps,
-                            denies_removed=denies_x,
-                            boundary_removed=bnd_x,
-                        )
-                        if acc > best_acc:
-                            best_acc = acc
-                            best_act = act
-                            if best_acc == Access.YES:
-                                break
-                    if best_acc < Access.YES and can_create_ver:
-                        if y.boundary_arn is not None:
-                            if not y.boundary_arn.startswith("arn:aws:iam::aws:policy/"):
-                                acc = self.evaluator.access(
-                                    x,
-                                    "iam:CreatePolicyVersion",
-                                    Resource(
-                                        arn=y.boundary_arn,
-                                        account_id=y.account_id,
-                                        policy=None,
-                                        kind="other",
-                                    ),
-                                    elevated=elev_x,
-                                    ignore_scps=ignore_scps,
-                                    denies_removed=denies_x,
-                                    boundary_removed=bnd_x,
-                                )
-                                if acc > best_acc:
-                                    best_acc = acc
-                                    best_act = "iam:CreatePolicyVersion"
-                        elif any_pol_cpv > best_acc:
-                            best_acc = any_pol_cpv
-                            best_act = "iam:CreatePolicyVersion"
-                    if best_acc < Access.MAYBE and can_set_def_ver:
-                        if y.boundary_arn is not None:
-                            if not y.boundary_arn.startswith("arn:aws:iam::aws:policy/"):
-                                acc = min(
-                                    Access.MAYBE,
-                                    self.evaluator.access(
-                                        x,
-                                        "iam:SetDefaultPolicyVersion",
-                                        Resource(
-                                            arn=y.boundary_arn,
-                                            account_id=y.account_id,
-                                            policy=None,
-                                            kind="other",
-                                        ),
-                                        elevated=elev_x,
-                                        ignore_scps=ignore_scps,
-                                        denies_removed=denies_x,
-                                        boundary_removed=bnd_x,
-                                    ),
-                                )
-                                if acc > best_acc:
-                                    best_acc = acc
-                                    best_act = "iam:SetDefaultPolicyVersion"
-                        elif any_pol_sdv > best_acc:
-                            best_acc = any_pol_sdv
-                            best_act = "iam:SetDefaultPolicyVersion"
-                    if best_acc > Access.NO:
-                        step = (
-                            f"{x_lbl} removes own permissions boundary via {best_act}"
-                            if y.arn == x.arn
-                            else f"{x_lbl} removes permissions boundary on {self._label(y)} via {best_act}"
-                        )
-                        bnd_rem_targets.append((y.arn, best_acc, step))
+            if role.boundary is not None and not (is_self and x.boundary_removed):
+                acc, act = self._best(x, _SET_BOUNDARY_ACTIONS, _PERMISSION_SETS, cap=cap)
+                if acc > Access.NO:
+                    step = f"{x_lbl} removes permissions boundary on {lbl} via {act}"
+                    boundaries.append((role.arn, acc, step))
+        return elevated, denies, boundaries
 
-        return edges, elev_targets, deny_rem_targets, bnd_rem_targets
+    def _target_label(self, x: _Actor, y: Principal) -> str:
+        return "self" if y.arn == x.principal.arn else self._label(y)
 
     def outgoing(
         self,
@@ -1515,27 +1173,13 @@ class _ReachGraph:
         denies_rem: bool,
         bnd_rem: bool,
         ignore_scps: bool,
-    ) -> tuple[
-        list[tuple[str, bool, bool, bool, Access, str]],
-        list[tuple[str, Access, str]],
-        list[tuple[str, Access, str]],
-        list[tuple[str, Access, str]],
-    ]:
+    ) -> tuple[list[_Edge], list[_Target], list[_Target], list[_Target]]:
         key = (arn, elev, denies_rem, bnd_rem, ignore_scps)
-        if key not in self._adj_cache:
-            edges, elevs, deny_rems, bnd_rems = self._build_node_edges(
+        if key not in self._outgoing_cache:
+            self._outgoing_cache[key] = self._build_node_edges(
                 self.by_arn[arn], elev, denies_rem, bnd_rem, ignore_scps
             )
-            self._adj_cache[key] = edges
-            self._elev_cache[key] = elevs
-            self._deny_rem_cache[key] = deny_rems
-            self._bnd_rem_cache[key] = bnd_rems
-        return (
-            self._adj_cache[key],
-            self._elev_cache[key],
-            self._deny_rem_cache[key],
-            self._bnd_rem_cache[key],
-        )
+        return self._outgoing_cache[key]
 
 
 def _run_dijkstra(

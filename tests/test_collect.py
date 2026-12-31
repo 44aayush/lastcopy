@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import stat
 import types
@@ -18,55 +19,25 @@ from botocore.exceptions import ClientError  # noqa: E402
 from botocore.stub import Stubber  # noqa: E402
 from moto import mock_aws  # noqa: E402
 
-from lastcopy.collect import CollectionError, POLICY, collect, run  # noqa: E402
+from lastcopy.collect import (  # noqa: E402
+    CollectionError,
+    POLICY,
+    _collect_org_administrators,
+    collect,
+    run,
+)
 from lastcopy.engine import analyze  # noqa: E402
 from lastcopy.model import EbsStore, S3Replica, S3Store, parse_snapshot  # noqa: E402
-
-_OP_TO_IAM: dict[tuple[str, str], str] = {
-    ("s3", "ListBuckets"): "s3:ListAllMyBuckets",
-    ("s3", "GetBucketEncryption"): "s3:GetEncryptionConfiguration",
-    ("s3", "GetObjectLockConfiguration"): "s3:GetBucketObjectLockConfiguration",
-    ("s3", "GetBucketReplication"): "s3:GetReplicationConfiguration",
-}
-
-
-def _policy_actions() -> set[str]:
-    actions: set[str] = set()
-    for stmt in POLICY["Statement"]:
-        act = stmt["Action"]
-        if isinstance(act, str):
-            actions.add(act)
-        else:
-            actions.update(act)
-    return actions
-
-
-def _attach_call_recorder(session: boto3.Session) -> list[tuple[str, str]]:
-    calls: list[tuple[str, str]] = []
-
-    def _on_before_call(model, **kwargs) -> None:
-        calls.append((model.service_model.service_name, model.name))
-
-    session.events.register("before-call", _on_before_call)
-    return calls
-
-
-def _assert_calls_readonly_and_in_policy(calls: list[tuple[str, str]]) -> None:
-    allowed = _policy_actions()
-    assert calls, "expected at least one AWS API call to be recorded"
-    for service, op in calls:
-        assert op.startswith(("Get", "List", "Describe", "Head")), (
-            f"Non-read-only AWS operation called: {service}:{op}"
-        )
-        iam_action = _OP_TO_IAM.get((service, op), f"{service}:{op}")
-        assert iam_action in allowed, (
-            f"AWS operation {service}:{op} ({iam_action}) is not covered by POLICY"
-        )
-
+from lastcopy.org import IDENTITY_CENTER, STACKSETS  # noqa: E402
+from tests.aws_calls import (  # noqa: E402
+    assert_calls_readonly_and_in_policy,
+    attach_call_recorder,
+    policy_actions,
+)
 
 def test_policy_structure() -> None:
     assert POLICY["Version"] == "2012-10-17"
-    actions = _policy_actions()
+    actions = policy_actions()
     assert "sts:GetCallerIdentity" in actions
     assert "iam:GetAccountAuthorizationDetails" in actions
     assert "s3:ListAllMyBuckets" in actions
@@ -248,11 +219,11 @@ def test_collect_full_moto_estate_and_analyze() -> None:
     backup.create_backup_vault(BackupVaultName="main-vault")
 
     collect_session = boto3.Session(region_name=region)
-    calls = _attach_call_recorder(collect_session)
+    calls = attach_call_recorder(collect_session)
     fixed_now = datetime(2026, 12, 28, 0, 0, 0, tzinfo=timezone.utc)
 
     raw = collect(collect_session, [region], now=fixed_now)
-    _assert_calls_readonly_and_in_policy(calls)
+    assert_calls_readonly_and_in_policy(calls)
 
     snap = parse_snapshot(raw)
     acct = snap.accounts[0]
@@ -683,7 +654,7 @@ def test_stubbed_org_scps_locks_pagination_kms_and_fallbacks() -> None:
     bkp_s.add_response("list_recovery_points_by_backup_vault", {"RecoveryPoints": rps}, {"BackupVaultName": "v1"})
 
     raw = collect(ss, ["us-east-1"], now=now)
-    _assert_calls_readonly_and_in_policy(ss.calls)
+    assert_calls_readonly_and_in_policy(ss.calls)
 
     snap = parse_snapshot(raw)
     a = snap.accounts[0]
@@ -771,7 +742,7 @@ def test_organizations_denied_sets_null_and_warns() -> None:
     ss.stubbers[("backup", "us-east-1")].add_response("list_backup_vaults", {"BackupVaultList": []})
 
     raw = collect(ss, ["us-east-1"])
-    _assert_calls_readonly_and_in_policy(ss.calls)
+    assert_calls_readonly_and_in_policy(ss.calls)
     acct = raw["accounts"][0]
     assert acct["org_member"] is None
     assert acct["scps"] is None
@@ -816,7 +787,8 @@ def test_run_writes_0600_and_reports_to_stderr(tmp_path: Path, capsys, monkeypat
     rc = run(args)
     assert rc == 0
     assert out_file.exists()
-    assert stat.S_IMODE(out_file.stat().st_mode) == 0o600
+    if os.name != "nt":
+        assert stat.S_IMODE(out_file.stat().st_mode) == 0o600
     snap = parse_snapshot(json.loads(out_file.read_text(encoding="utf-8")))
     assert len(snap.accounts) == 1
 
@@ -928,7 +900,7 @@ def test_stubbed_dynamodb_and_no_org_account() -> None:
     ss.stubbers[("backup", "us-east-1")].add_response("list_backup_vaults", {"BackupVaultList": []})
 
     raw = collect(ss, ["us-east-1"], now=now)
-    _assert_calls_readonly_and_in_policy(ss.calls)
+    assert_calls_readonly_and_in_policy(ss.calls)
 
     snap = parse_snapshot(raw)
     a = snap.accounts[0]
@@ -957,12 +929,12 @@ def test_collect_importable_without_boto3_and_clear_error_when_missing(monkeypat
             assert not node.module.startswith(("boto3", "botocore"))
 
     monkeypatch.setitem(sys.modules, "boto3", None)
-    with pytest.raises(CollectionError, match="boto3 is required"):
+    with pytest.raises(CollectionError, match="needs boto3"):
         collect(object(), ["us-east-1"])
 
     rc = run(types.SimpleNamespace(profile=None, region=["us-east-1"], output=str(tmp_path / "x.json")))
     assert rc == 2
-    assert "boto3 is required" in capsys.readouterr().err
+    assert "needs boto3" in capsys.readouterr().err
 
 
 def test_unknown_encryption_sentinels() -> None:
@@ -1070,7 +1042,7 @@ def test_unknown_encryption_sentinels() -> None:
     ss.stubbers[("backup", "us-east-1")].add_response("list_backup_vaults", {"BackupVaultList": []})
 
     raw = collect(ss, ["us-east-1"], now=now)
-    _assert_calls_readonly_and_in_policy(ss.calls)
+    assert_calls_readonly_and_in_policy(ss.calls)
     snap = parse_snapshot(raw)
     stores_by_name = {s.name: s for s in snap.accounts[0].stores}
 
@@ -1301,7 +1273,7 @@ def test_cross_region_referenced_key_collected_and_pending_deletion_not_retried(
     ss.stubbers[("backup", "us-east-1")].add_response("list_backup_vaults", {"BackupVaultList": []})
 
     raw = collect(ss, ["us-east-1"], now=now)
-    _assert_calls_readonly_and_in_policy(ss.calls)
+    assert_calls_readonly_and_in_policy(ss.calls)
     kms_eu.assert_no_pending_responses()
     kms_us.assert_no_pending_responses()
 
@@ -1375,7 +1347,7 @@ def test_failed_describe_key_assumes_imported_material() -> None:
     kms_s.add_client_error("get_key_policy", service_error_code="AccessDeniedException", http_status_code=403)
 
     raw = collect(ss, ["us-east-1"])
-    _assert_calls_readonly_and_in_policy(ss.calls)
+    assert_calls_readonly_and_in_policy(ss.calls)
 
     assert raw["accounts"][0]["keys"] == [
         {
@@ -1880,7 +1852,7 @@ def test_collector_access_denied_property() -> None:
 
     fixed_now = datetime(2026, 12, 28, 0, 0, 0, tzinfo=timezone.utc)
     base_session = boto3.Session(region_name=region)
-    recorded_calls = _attach_call_recorder(base_session)
+    recorded_calls = attach_call_recorder(base_session)
     base_raw = collect(base_session, [region], now=fixed_now)
     base_analysis = analyze(parse_snapshot(base_raw))
     base_by_name = {sr.store.name: sr for sr in base_analysis.stores}
@@ -1919,3 +1891,77 @@ def test_collector_access_denied_property() -> None:
                     assert fail_sr.basis != "immutable", (
                         f"{store_name} became immutable when {fail_svc}:{fail_op} denied"
                     )
+
+
+# --- Organisation administrators ---
+
+
+def _org_admins(*responses, org_member: bool | None = True, account_id: str = "111111111111"):
+    client = boto3.Session(
+        region_name="us-east-1", aws_access_key_id="test", aws_secret_access_key="test"
+    ).client("organizations")
+    warnings: list[str] = []
+    with Stubber(client) as stub:
+        for operation, result in responses:
+            if isinstance(result, str):
+                stub.add_client_error(
+                    operation,
+                    service_error_code="AccessDeniedException",
+                    service_message=result,
+                    http_status_code=400,
+                )
+            else:
+                stub.add_response(operation, result)
+        found = _collect_org_administrators(client, account_id, org_member, warnings, (ClientError,))
+        stub.assert_no_pending_responses()
+    return (*found, warnings)
+
+
+def _admins(*ids: str) -> tuple[str, dict]:
+    return "list_delegated_administrators", {"DelegatedAdministrators": [{"Id": i} for i in ids]}
+
+
+_NOT_AN_ADMINISTRATOR = "You don't have permissions to access this resource."
+_IAM_DENIED = (
+    "User: arn:aws:iam::111111111111:user/a is not authorized to perform: "
+    "organizations:ListDelegatedAdministrators on resource: * because no identity-based policy "
+    "allows the organizations:ListDelegatedAdministrators action"
+)
+
+
+def test_org_administrators_listed_for_management_and_delegated_accounts() -> None:
+    enabled = (
+        "list_aws_service_access_for_organization",
+        {"EnabledServicePrincipals": [{"ServicePrincipal": STACKSETS}]},
+    )
+    own, services, warnings = _org_admins(_admins("111111111111"), _admins("222222222222"), enabled)
+    assert own == [STACKSETS]
+    assert services == {
+        "trusted": [STACKSETS],
+        "delegated_admins": {"111111111111": [STACKSETS], "222222222222": [IDENTITY_CENTER]},
+    }
+    assert warnings == []
+
+
+def test_org_administrators_ordinary_member_versus_missing_permission() -> None:
+    assert _org_admins(("list_delegated_administrators", _NOT_AN_ADMINISTRATOR)) == ([], None, [])
+
+    own, services, warnings = _org_admins(("list_delegated_administrators", _IAM_DENIED))
+    assert own is None and services is None
+    assert "ListDelegatedAdministrators failed" in warnings[0]
+
+    # The management account is always an administrator, whatever the message says.
+    own, _, warnings = _org_admins(
+        ("list_delegated_administrators", _NOT_AN_ADMINISTRATOR), org_member=False
+    )
+    assert own is None and warnings
+
+
+def test_org_administrators_unknown_service_access_and_unknown_membership() -> None:
+    own, services, warnings = _org_admins(
+        _admins(), _admins(), ("list_aws_service_access_for_organization", _IAM_DENIED)
+    )
+    assert own == []
+    assert services == {"trusted": None, "delegated_admins": {}}
+    assert "ListAWSServiceAccessForOrganization failed" in warnings[0]
+    assert _org_admins(org_member=None) == (None, None, [])

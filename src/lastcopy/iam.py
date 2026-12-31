@@ -584,40 +584,43 @@ def _assumed_role_match(val: str, principal: Principal) -> bool:
     return len(sub) >= 3 and sub[1] == principal.name
 
 
-def _principal_matches(cstmt: _CompiledStmt, principal: Principal) -> tuple[bool, bool]:
-    """Return (direct_match, root_delegation_match) for a resource-policy statement."""
+def _principal_matches(cstmt: _CompiledStmt, principal: Principal) -> str | None:
+    """How a resource-policy statement names the principal, strongest match first.
+
+    "direct": a user ARN, a role session or everyone. An Allow is not limited by a boundary.
+    "role": the role's own ARN. An Allow is limited by the role's permissions boundary.
+    "root": the principal's account. An Allow only delegates to IAM.
+    """
     if cstmt.principal_mode == "principal":
         p = cstmt.principal_raw
         if p == "*":
-            return True, False
+            return "direct"
         if isinstance(p, dict):
             aws_vals = [v for v in as_list(p.get("AWS")) if isinstance(v, str)]
-            direct = any(
-                v == "*" or v == principal.arn or _assumed_role_match(v, principal)
-                for v in aws_vals
-            )
+            if any(v == "*" or _assumed_role_match(v, principal) for v in aws_vals):
+                return "direct"
+            if principal.arn in aws_vals:
+                return "role" if principal.type == "role" else "direct"
             root_arn = f"arn:aws:iam::{principal.account_id}:root"
-            delegated = (not direct) and (
-                (root_arn in aws_vals) or (principal.account_id in aws_vals)
-            )
-            return direct, delegated
-        return False, False
+            if root_arn in aws_vals or principal.account_id in aws_vals:
+                return "root"
+        return None
 
     if cstmt.principal_mode == "not_principal":
         np = cstmt.principal_raw
         if np == "*":
-            return False, False
+            return None
         if isinstance(np, dict):
             aws_vals = [v for v in as_list(np.get("AWS")) if isinstance(v, str)]
             if any(
                 v == "*" or v == principal.arn or _assumed_role_match(v, principal)
                 for v in aws_vals
             ):
-                return False, False
-            return True, False
-        return False, False
+                return None
+            return "direct"
+        return None
 
-    return False, False
+    return None
 
 
 @dataclass
@@ -702,13 +705,12 @@ class Evaluator:
         principal: Principal,
         *,
         any_resource: bool,
-    ) -> tuple[_Flags, _Flags]:
-        """Return (direct_flags, delegated_flags) for a resource policy."""
-        direct_flags = _Flags()
-        delegated_flags = _Flags()
+    ) -> tuple[_Flags, _Flags, _Flags]:
+        """Return flags for grants to (the principal, its role ARN, its account root)."""
+        flags = {"direct": _Flags(), "role": _Flags(), "root": _Flags()}
         for cstmt in self._compile(doc).candidates(service_lower):
-            direct, delegated = _principal_matches(cstmt, principal)
-            if not direct and not delegated:
+            match = _principal_matches(cstmt, principal)
+            if match is None:
                 continue
             if not cstmt.matches_action(action_lower):
                 continue
@@ -721,12 +723,8 @@ class Evaluator:
             )
             if not matched:
                 continue
-            conditional = cstmt.conditional or uncertain
-            if direct:
-                direct_flags.record(cstmt.effect, conditional)
-            elif delegated:
-                delegated_flags.record(cstmt.effect, conditional)
-        return direct_flags, delegated_flags
+            flags[match].record(cstmt.effect, cstmt.conditional or uncertain)
+        return flags["direct"], flags["role"], flags["root"]
 
     def _raw_access(
         self,
@@ -793,7 +791,7 @@ class Evaluator:
                 scp_allow = min(scp_allow, lvl_flags.allow_level)
 
         if resource.policy is not None:
-            res_direct, res_deleg = self._eval_resource_doc(
+            res_direct, res_role, res_deleg = self._eval_resource_doc(
                 resource.policy,
                 action_lower,
                 service_lower,
@@ -802,13 +800,14 @@ class Evaluator:
                 any_resource=any_res,
             )
         else:
-            res_direct, res_deleg = _Flags(), _Flags()
+            res_direct, res_role, res_deleg = _Flags(), _Flags(), _Flags()
 
         if (
             id_flags.uncond_deny
             or boundary_flags.uncond_deny
             or scp_uncond_deny
             or res_direct.uncond_deny
+            or res_role.uncond_deny
             or res_deleg.uncond_deny
         ):
             return Access.NO
@@ -818,10 +817,16 @@ class Evaluator:
             or boundary_flags.cond_deny
             or scp_cond_deny
             or res_direct.cond_deny
+            or res_role.cond_deny
             or res_deleg.cond_deny
         )
 
         id_side = min(id_flags.allow_level, boundary_flags.allow_level, scp_allow)
+        # A grant to a role's ARN stays inside its boundary; any other direct grant does not.
+        direct_grant = min(
+            max(res_direct.allow_level, min(res_role.allow_level, boundary_flags.allow_level)),
+            scp_allow,
+        )
 
         if principal.account_id == resource.account_id:
             if resource.kind == "kms":
@@ -829,22 +834,19 @@ class Evaluator:
                     # Unknown KMS key policy: could allow directly within SCP limits.
                     allow = max(id_side, min(Access.MAYBE, scp_allow))
                 else:
-                    direct_grant = min(res_direct.allow_level, scp_allow)
                     deleg_grant = min(id_side, res_deleg.allow_level)
                     allow = max(direct_grant, deleg_grant)
             elif resource.kind == "role" and action_lower == "sts:assumerole":
                 if resource.policy is None:
                     return Access.NO
-                direct_grant = min(res_direct.allow_level, scp_allow)
                 deleg_grant = min(id_side, res_deleg.allow_level)
                 allow = max(direct_grant, deleg_grant)
             else:
-                direct_grant = min(res_direct.allow_level, scp_allow)
                 allow = max(direct_grant, id_side)
         else:
             if resource.policy is None:
                 return Access.NO
-            res_side = max(res_direct.allow_level, res_deleg.allow_level)
+            res_side = max(res_direct.allow_level, res_role.allow_level, res_deleg.allow_level)
             allow = min(id_side, res_side)
 
         if any_cond_deny and allow == Access.YES:

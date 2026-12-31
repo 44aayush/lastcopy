@@ -89,6 +89,22 @@ _STEP_PATTERNS: tuple[tuple[re.Pattern[str], Any], ...] = (
         lambda m: f"{m.group(1)} runs a Lambda function using role {m.group(2)}",
     ),
     (
+        re.compile(r"^(.+?) deploys new admin in (.+?) via CloudFormation StackSets$"),
+        lambda m: f"{m.group(1)} uses CloudFormation StackSets to create an administrator in account {m.group(2)}",
+    ),
+    (
+        re.compile(r"^(.+?) registers a delegated administrator to become new admin in (.+)$"),
+        lambda m: f"{m.group(1)} registers a delegated administrator that can take over account {m.group(2)}",
+    ),
+    (
+        re.compile(r"^(.+?) assigns new admin in (.+?) via IAM Identity Center$"),
+        lambda m: f"{m.group(1)} uses IAM Identity Center to give itself administrator access to account {m.group(2)}",
+    ),
+    (
+        re.compile(r"^(.+?) signs in as (.+?) via IAM Identity Center$"),
+        lambda m: f"{m.group(1)} changes Identity Center users or groups to sign in as {m.group(2)}",
+    ),
+    (
         re.compile(r"^(.+?) elevates self via .+$"),
         lambda m: f"{m.group(1)} grants itself full permissions",
     ),

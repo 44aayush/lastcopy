@@ -31,11 +31,13 @@ Aurora clusters, EFS, FSx, Redshift; other clouds; applying fixes; data-plane da
 | --- | --- |
 | `src/lastcopy/model.py` | Dataclasses, snapshot parsing, validation, merging |
 | `src/lastcopy/iam.py` | Policy evaluation, three-valued |
+| `src/lastcopy/org.py` | Which accounts can administer others through AWS Organizations |
 | `src/lastcopy/reach.py` | Which principals one stolen credential can become |
 | `src/lastcopy/engine.py` | Copies, destruction routes, verdicts |
 | `src/lastcopy/remedy.py` | Candidate fixes, each verified by re-analysis |
 | `src/lastcopy/report.py` | Text, JSON and HTML output |
 | `src/lastcopy/collect.py` | Read-only boto3 collector |
+| `src/lastcopy/private_file.py`, `windows_file.py` | Output files only the current user can read |
 | `src/lastcopy/cli.py` | Command line |
 
 ## Snapshot format (schema_version 1)
@@ -48,6 +50,9 @@ Aurora clusters, EFS, FSx, Redshift; other clouds; applying fixes; data-plane da
     "org_member": true | false | null,      // true = a member account that SCPs apply to
     "management_account_id": str | null,    // the organisation's management account, if known
     "scps": null | [[policy, ...], ...],    // outer list = levels (root, OU, account); null = not collected
+    "delegated_admin_for": [service] | null, // services this account administers for its organisation; null = unknown
+    "org_services": null | {                 // only the management account and delegated administrators can read this
+        "trusted": [service] | null, "delegated_admins": {account_id: [service]} | null },
     "principals": [ { "arn", "type": "user"|"role", "name",
         "policies": [ {"name", "arn": str|null, "document": policy} ],   // inline, attached and group policies
         "groups": [group arn] | null,        // users only; null = not collected
@@ -94,7 +99,7 @@ A principal in a resource policy given as an assumed-role session (`arn:aws:sts:
 Combining, for a principal acting on a resource in the same account:
 1. Any unconditional explicit deny in identity policies, boundary, SCPs or the resource policy gives NO.
 2. SCPs, if collected: every level must allow. `null` SCPs are treated as absent (this can only over-report).
-3. A resource policy that allows the principal *by its own ARN or by `*`* grants access on its own, regardless of what the boundary implicitly denies.
+3. A resource policy that allows the principal grants access on its own. If it names a user's ARN, a role session or `*`, what the boundary implicitly denies does not matter. If it names a *role's ARN*, the boundary must allow the action too. This also holds for key policies and role trust policies.
 4. Otherwise the identity policies must allow, and the boundary, if present, must allow.
 5. A resource policy naming the account root (or bare account id) delegates to IAM: it grants nothing on its own.
 6. KMS keys and role trust policies: identity policies only count if the key policy (or trust policy) delegates to the account root for that action. So the result is max(direct grant, min(identity side, delegation)), and a conditional delegation gives MAYBE. A key policy given as `null` is unknown: the result is max(identity side, MAYBE). A missing trust policy allows nothing.
@@ -106,7 +111,7 @@ Policies that exist but could not be read are stored by the collector as a docum
 
 **Editing the guard.** A principal who can rewrite a resource policy can remove its denials and grant access to anyone. If any principal X that the credential reaches has `Put*Policy` access at level L on the resource:
 - *S3 actions and DynamoDB item actions*: the credential's access is at least L, whatever else X or its SCPs deny, because X can grant an outside account that the attacker owns, and SCPs do not bind outside principals.
-- *KMS keys and vaults* (no outside access for the actions we care about): at least min(L, the best result over every reached principal with the policy replaced by "allow this principal everything").
+- *KMS keys and vaults* (no outside access for the actions we care about): at least min(L, the best result over every reached principal with the policy replaced by "allow everyone everything"). The attacker can name a role session in the new policy, so no boundary limits this.
 With only `Delete*Policy`, the replacement is "no policy". Actions: S3 `s3:PutBucketPolicy`/`s3:DeleteBucketPolicy`; KMS `kms:PutKeyPolicy`; vault `backup:PutBackupVaultAccessPolicy`/`backup:DeleteBackupVaultAccessPolicy`; DynamoDB `dynamodb:PutResourcePolicy`/`dynamodb:DeleteResourcePolicy`. The evidence must name the policy edit as a step.
 
 ## Reach: what one credential can become
@@ -123,9 +128,18 @@ Every user and role in the snapshot is a starting credential, except service-lin
   - *denies removed* (Y's identity-side denies no longer count): `iam:DetachUserPolicy` + `iam:DeleteUserPolicy` or the role equivalents on Y, where `iam:PutUserPolicy`/`iam:PutRolePolicy`/`iam:PutGroupPolicy` also count for inline policies because they can overwrite them (one of the two suffices when every policy with a matching Deny is of that kind; a group's Deny needs `iam:RemoveUserFromGroup` or the group equivalents), or `iam:CreatePolicyVersion` on every managed policy holding the Deny. If the kind is unclear, MAYBE.
   - *boundary removed*: `iam:DeleteUserPermissionsBoundary`/`iam:DeleteRolePermissionsBoundary` or `iam:PutUserPermissionsBoundary`/`iam:PutRolePermissionsBoundary` on Y, or `iam:CreatePolicyVersion` on `boundary_arn` (`iam:SetDefaultPolicyVersion` there gives MAYBE; also MAYBE when `boundary_arn` is null).
 - **Become account admin**: a synthetic principal per account ("a new admin in account A") with allow-everything, no boundary and no denies; only SCPs bind it. X gets there by creating it: `iam:CreateUser` + (`iam:AttachUserPolicy` or `iam:PutUserPolicy`) + (`iam:CreateAccessKey` or `iam:CreateLoginProfile`), or `iam:CreateRole` + (`iam:AttachRolePolicy` or `iam:PutRolePolicy`), all as any-resource checks; or by being a principal with all three flags set. Its identifier must not be a possible ARN, so that no real user can collide with it.
+- **Take over member accounts**, from the management account (M) or a delegated administrator for the service (D). If we do not know whether an account is D, or whether two accounts share an organisation, the route is capped at MAYBE. Accounts known to be in different organisations, or in none, are never linked.
+  - *StackSets, service-managed*: `cloudformation:CreateStackSet` + `cloudformation:CreateStackInstances` makes X the synthetic admin of every member account, never of M. The stack runs with full permissions, but the member's SCPs bind the admin it creates. If trusted access is off, X must be in M and also have `cloudformation:ActivateOrganizationsAccess` (MAYBE without `organizations:EnableAWSServiceAccess`); if that setting is unknown, MAYBE. `cloudformation:UpdateStackSet` alone gives MAYBE.
+  - *StackSets, self-managed*: `iam:PassRole` on a role trusting `cloudformation`, with the same two actions, or with `cloudformation:UpdateStackSet` for MAYBE. The execution roles in other accounts follow from that role's own `sts:AssumeRole`.
+  - *Registering an administrator*: `organizations:RegisterDelegatedAdministrator` in M gives the synthetic admin of every member account at MAYBE. The attacker can register an account they already control, or invite one of their own.
+  - *Identity Center assignment*: `sso:CreateAccountAssignment` on the account, a permission set and the instance gives the synthetic admin of that account at MAYBE, because the attacker also needs a directory user to sign in as. D cannot do this for M.
+  - *Identity Center users and groups*: `identitystore:CreateGroupMembership`, `sso-directory:AddMemberToGroup` or `sso-directory:UpdatePassword` gives every `AWSReservedSSO_` role at MAYBE, also in M.
+  - *Permission sets*: `sso:ProvisionPermissionSet` with an action that changes a permission set's policies or boundary sets the matching flag (elevated, denies removed, boundary removed) on `AWSReservedSSO_` roles. A policy limited to some permission sets gives MAYBE, because the snapshot does not link sets to roles.
 - **Lift SCPs**: if the credential reaches a principal in the management account of an organisation with `organizations:DetachPolicy` or `organizations:UpdatePolicy` at level L, its reach is recomputed with the SCPs of that organisation's member accounts ignored, capped at L, and merged in. If the credential reaches `organizations:LeaveOrganization` in a member account, that account's SCPs are ignored at MAYBE. Lifting one account's SCPs can expose the next lift, so repeat until nothing changes. Lifting never reduces reach, so one growing set of lifted accounts is enough: first all lifts at YES, then all at MAYBE.
 
-Where a store's verdict depends on an SCP and the management account is not in the snapshot, add a note saying so.
+Where a store's verdict depends on an SCP and the management account is not in the snapshot, add a note saying so. A store that survives by permissions alone also gets a note naming the management account and delegated administrators that are not in the snapshot, or saying that they, or its membership of an organisation, are unknown. Where files disagree about delegated administrators or trusted access, the claim of more power counts.
+
+The collector treats an account as an ordinary member (`delegated_admin_for: []`) when AWS answers `ListDelegatedAdministrators` with "You don't have permissions to access this resource". A missing IAM permission is worded differently ("is not authorized to perform") and leaves the field null. The live check pins this wording.
 
 Each reached node keeps its path as human-readable steps for the evidence. If the snapshot has more than one account, names in evidence include the account id.
 
@@ -185,6 +199,7 @@ Planning must stay fast: a fix only affects the stores it touches, so re-analyse
 - Only the commercial AWS partition is supported.
 - Object Lock default retention covers each object only for a period after it was written. The collector cannot see per-object retention, so such buckets are at best `conditional` unless the operator supplies `all_locked_until`.
 - Pass-role and code-hijack routes cover the services listed above, not every AWS service.
+- Central root access (`sts:AssumeRoot` from the management account or an IAM delegated administrator) is not modelled.
 - We assume that setting RDS backup retention to 0 deletes existing automated backups.
 - A snapshot describes one moment, and only the regions listed in it.
 - The tool cannot show that a backup restores. Test restores regularly.
