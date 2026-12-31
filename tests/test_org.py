@@ -165,6 +165,36 @@ def test_unknown_organisation_is_conditional_not_survives() -> None:
     assert _verdict(_member(**unknown), attacker) == "conditional"
 
 
+@pytest.mark.parametrize("actions", [["organizations:RegisterDelegatedAdministrator"], DEPLOY])
+@pytest.mark.parametrize("target_member", [None, True])
+@pytest.mark.parametrize("delegated", [None, []])
+def test_account_that_may_be_the_management_account_is_conditional(
+    actions: list[str], target_member: bool | None, delegated: list[str] | None
+) -> None:
+    target = _member(org_member=target_member, management_account_id=None)
+    maybe_mgmt = _member(
+        ACCT2,
+        org_member=None,
+        management_account_id=None,
+        delegated_admin_for=delegated,
+        principals=[_user(ACCT2, *actions)],
+        stores=[],
+    )
+    assert _verdict(target, maybe_mgmt) == "conditional"
+
+
+def test_account_known_not_to_be_the_management_account_cannot_register() -> None:
+    # The target names another management account, so this unknown account is not it.
+    other = _member(
+        ACCT2,
+        org_member=None,
+        management_account_id=None,
+        principals=[_user(ACCT2, "organizations:RegisterDelegatedAdministrator")],
+        stores=[],
+    )
+    assert _verdict(_member(), other) == "survives"
+
+
 def test_stacksets_do_not_deploy_to_the_management_account() -> None:
     mgmt = _mgmt(_user(MGMT, *DEPLOY), stores=[s3_dict("mgmt-bkt")])
     assert _verdict(mgmt, _member()) == "survives"

@@ -1019,7 +1019,7 @@ class _ReachGraph:
         """
         acct = x.principal.account_id
         action = "organizations:RegisterDelegatedAdministrator"
-        if not self.org.is_management(acct) or not self._can(x, action, "*", any_resource=True):
+        if not self._can(x, action, "*", any_resource=True):
             return []
         x_lbl = self._label(x.principal)
         return [
@@ -1029,7 +1029,7 @@ class _ReachGraph:
                 f"{x_lbl} registers a delegated administrator to become {syn.name}",
             )
             for target, syn in self.syn_by_acct.items()
-            if target != acct and self.org.administers(acct, STACKSETS, target) > Access.NO
+            if target != acct and self.org.manages(acct, target) > Access.NO
         ]
 
     def _stackset_edges(self, x: _Actor) -> list[_Edge]:

@@ -65,9 +65,22 @@ class OrgMap:
     def administers(self, account_id: str, service: str, target_id: str) -> Access:
         """Whether an account can use an organisation-wide service on a target account."""
         linked = self._linked(account_id, target_id)
+        delegated = min(linked, self._delegated(account_id, service))
+        return max(delegated, self.manages(account_id, target_id))
+
+    def manages(self, account_id: str, target_id: str) -> Access:
+        """Whether an account is the management account of a target's organisation."""
+        linked = self._linked(account_id, target_id)
         if linked == Access.NO or self.is_management(account_id):
             return linked
-        return min(linked, self._delegated(account_id, service))
+        acct = self.accounts[account_id]
+        unknown = (
+            account_id != target_id
+            and acct.org_member is None
+            and acct.management_account_id is None
+            and self.accounts[target_id].management_account_id is None
+        )
+        return Access.MAYBE if unknown else Access.NO
 
     def service_enabled(self, account_id: str, service: str) -> bool | None:
         """Whether the organisation has turned a service on. None if unknown."""
