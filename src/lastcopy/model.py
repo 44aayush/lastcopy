@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import json
 from typing import Any
@@ -203,6 +203,14 @@ Store = S3Store | RdsStore | DynamoStore | EbsStore
 
 
 @dataclass
+class OrgServices:
+    """Organisation-wide service settings, readable only by its administrator accounts."""
+
+    trusted: list[str] | None = None
+    delegated_admins: dict[str, list[str]] | None = None
+
+
+@dataclass
 class Account:
     """A single AWS account within a snapshot."""
 
@@ -211,6 +219,8 @@ class Account:
     org_member: bool | None = None
     management_account_id: str | None = None
     scps: list[list[dict[str, Any]]] | None = None
+    delegated_admin_for: list[str] | None = None
+    org_services: OrgServices | None = None
     principals: list[Principal] = field(default_factory=list)
     keys: list[Key] = field(default_factory=list)
     vaults: list[Vault] = field(default_factory=list)
@@ -718,6 +728,28 @@ def _parse_scps(raw: Any, path: str) -> list[list[dict[str, Any]]] | None:
     return levels
 
 
+def _opt_str_list(val: Any, path: str) -> list[str] | None:
+    if val is None:
+        return None
+    return [_req_str(s, f"{path}[{i}]") for i, s in enumerate(_req_list(val, path))]
+
+
+def _parse_org_services(raw: Any, path: str) -> OrgServices | None:
+    d = _opt_dict(raw, path)
+    if d is None:
+        return None
+    admins_raw = _opt_dict(d.get("delegated_admins"), f"{path}.delegated_admins")
+    admins: dict[str, list[str]] | None = None
+    if admins_raw is not None:
+        admins = {
+            acct: _opt_str_list(services, f"{path}.delegated_admins.{acct}") or []
+            for acct, services in admins_raw.items()
+        }
+    return OrgServices(
+        trusted=_opt_str_list(d.get("trusted"), f"{path}.trusted"), delegated_admins=admins
+    )
+
+
 def _parse_account(raw: Any, path: str) -> Account:
     d = _req_dict(raw, path)
     account_id = _req_str(d.get("account_id"), f"{path}.account_id")
@@ -727,6 +759,8 @@ def _parse_account(raw: Any, path: str) -> Account:
     if management_account_id == "":
         raise SnapshotError(f"{path}.management_account_id: expected non-empty string or null")
     scps = _parse_scps(d.get("scps"), f"{path}.scps")
+    delegated_admin_for = _opt_str_list(d.get("delegated_admin_for"), f"{path}.delegated_admin_for")
+    org_services = _parse_org_services(d.get("org_services"), f"{path}.org_services")
     principals_raw = _req_list(d.get("principals", []), f"{path}.principals")
     keys_raw = _req_list(d.get("keys", []), f"{path}.keys")
     vaults_raw = _req_list(d.get("vaults", []), f"{path}.vaults")
@@ -747,6 +781,8 @@ def _parse_account(raw: Any, path: str) -> Account:
         org_member=org_member,
         management_account_id=management_account_id,
         scps=scps,
+        delegated_admin_for=delegated_admin_for,
+        org_services=org_services,
         principals=principals,
         keys=keys,
         vaults=vaults,
@@ -828,19 +864,7 @@ def merge_snapshots(snapshots: list[Snapshot]) -> Snapshot:
                 )
                 for v in acct.vaults
             ]
-            accounts.append(
-                Account(
-                    account_id=acct.account_id,
-                    name=acct.name,
-                    org_member=acct.org_member,
-                    management_account_id=acct.management_account_id,
-                    scps=acct.scps,
-                    principals=acct.principals,
-                    keys=acct.keys,
-                    vaults=normalized_vaults,
-                    stores=acct.stores,
-                )
-            )
+            accounts.append(replace(acct, vaults=normalized_vaults))
     min_dt = min(s.collected_at for s in snapshots)
     if len(snapshots) > 1 and (max_dt - min_dt) > timedelta(hours=24):
         diff = max_dt - min_dt

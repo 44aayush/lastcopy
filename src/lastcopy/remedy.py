@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 import json
 import re
@@ -129,13 +129,9 @@ def _clone_snapshot_for_trial(snap: Snapshot) -> Snapshot:
     cloned_accounts: list[Account] = []
     for acct in snap.accounts:
         cloned_accounts.append(
-            Account(
-                account_id=acct.account_id,
-                name=acct.name,
-                org_member=acct.org_member,
-                management_account_id=acct.management_account_id,
+            replace(
+                acct,
                 scps=copy.deepcopy(acct.scps),
-                principals=acct.principals,
                 keys=copy.deepcopy(acct.keys),
                 vaults=copy.deepcopy(acct.vaults),
                 stores=copy.deepcopy(acct.stores),

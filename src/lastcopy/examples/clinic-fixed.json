@@ -9,6 +9,7 @@
       "name": "riverside-clinic-prod",
       "org_member": true,
       "management_account_id": "333333333333",
+      "delegated_admin_for": [],
       "scps": [
         [
           {
@@ -496,6 +497,7 @@
       "name": "riverside-clinic-backup",
       "org_member": true,
       "management_account_id": "333333333333",
+      "delegated_admin_for": [],
       "scps": null,
       "principals": [
         {

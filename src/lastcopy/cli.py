@@ -10,7 +10,7 @@ import stat
 import sys
 from typing import Any, Sequence
 
-from lastcopy import __version__
+from lastcopy import BOTO3_HINT, __version__, private_file
 from lastcopy.engine import Analysis, analyze
 from lastcopy.model import Snapshot, SnapshotError, merge_snapshots, parse_snapshot
 from lastcopy.remedy import Plan, plan_fixes
@@ -141,17 +141,28 @@ def _write_output(content: str, output_path: str | None) -> None:
         return
 
     try:
-        fd = os.open(output_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            st = os.fstat(fd)
-            if stat.S_ISREG(st.st_mode):
-                os.fchmod(fd, 0o600)
-        except OSError:
-            pass
-        with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as fh:
-            fh.write(text)
+        if not private_file.WINDOWS:
+            _write_in_place(output_path, text)
+        elif os.path.exists(output_path) and not os.path.isfile(output_path):
+            # A device such as NUL has no access list to set.
+            with open(output_path, "w", encoding="utf-8", errors="replace") as fh:
+                fh.write(text)
+        else:
+            private_file.replace_private(output_path, text, errors="replace")
     except OSError as exc:
         raise _CliError(f"cannot write output {output_path!r}: {exc.strerror or exc}") from exc
+
+
+def _write_in_place(output_path: str, text: str) -> None:
+    """Write without replacing the file, so that `-o /dev/stdout > file` works."""
+    fd = os.open(output_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as fh:
+        fh.write(text)
 
 
 def _cmd_analyze(args: argparse.Namespace) -> int:
@@ -204,12 +215,12 @@ def _cmd_collect(args: argparse.Namespace) -> int:
     try:
         from lastcopy import collect
     except ImportError as exc:
-        raise _CliError("AWS collector requires optional dependencies: pip install 'lastcopy[aws]'") from exc
+        raise _CliError(BOTO3_HINT) from exc
 
     try:
         ret = collect.run(args)
     except ImportError as exc:
-        raise _CliError("AWS collector requires optional dependencies: pip install 'lastcopy[aws]'") from exc
+        raise _CliError(BOTO3_HINT) from exc
     return ret if isinstance(ret, int) else 0
 
 
@@ -217,7 +228,7 @@ def _cmd_collector_policy(_args: argparse.Namespace) -> int:
     try:
         from lastcopy import collect
     except ImportError as exc:
-        raise _CliError("AWS collector requires optional dependencies: pip install 'lastcopy[aws]'") from exc
+        raise _CliError(BOTO3_HINT) from exc
 
     policy = collect.POLICY
     out = policy if isinstance(policy, str) else json.dumps(policy, indent=2)
@@ -283,7 +294,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_demo.set_defaults(func=_cmd_demo)
 
-    p_collect = sub.add_parser("collect", help="Collect a read-only AWS snapshot (requires lastcopy[aws]).")
+    p_collect = sub.add_parser("collect", help="Collect a read-only AWS snapshot (requires boto3).")
     p_collect.add_argument("--profile", default=None, help="AWS CLI profile name.")
     p_collect.add_argument(
         "--region",

@@ -287,6 +287,81 @@ def test_resource_policy_bypasses_boundary_and_root_delegates_only() -> None:
     )
 
 
+def _role_with_boundary(boundary: dict, **kwargs):
+    snap = parse_snapshot(
+        snapshot_dict(
+            account_dict(ACCT1, principals=[role_dict("ops", ACCT1, boundary=boundary, **kwargs)]),
+        )
+    )
+    return Evaluator(snap), snap.accounts[0].principals[0]
+
+
+def test_boundary_limits_resource_policy_grants_to_a_role_arn() -> None:
+    # AWS: a grant to a role ARN is limited by an implicit deny in the role's boundary;
+    # a grant to a role session, or to everyone, is not.
+    no_s3 = policy_doc(stmt("Allow", "ec2:*", "*"))
+    role_arn = f"arn:aws:iam::{ACCT1}:role/ops"
+    session_arn = f"arn:aws:sts::{ACCT1}:assumed-role/ops/session"
+
+    def access(principal, boundary=no_s3, **flags) -> Access:
+        ev, role = _role_with_boundary(boundary)
+        res = Resource(
+            arn="arn:aws:s3:::bkt/*",
+            account_id=ACCT1,
+            policy=policy_doc(stmt("Allow", "s3:DeleteObject", "*", principal=principal)),
+            kind="s3",
+        )
+        return ev.access(role, "s3:DeleteObject", res, **flags)
+
+    assert access({"AWS": role_arn}) == Access.NO
+    assert access({"AWS": role_arn}, boundary_removed=True) == Access.YES
+    assert access({"AWS": role_arn}, boundary=policy_doc(stmt("Allow", "s3:*", "*"))) == Access.YES
+    assert (
+        access(
+            {"AWS": role_arn},
+            boundary=policy_doc(stmt("Allow", "s3:*", "*", condition={"Bool": {"aws:x": "true"}})),
+        )
+        == Access.MAYBE
+    )
+    assert access({"AWS": session_arn}) == Access.YES
+    assert access({"AWS": [role_arn, session_arn]}) == Access.YES
+    assert access("*") == Access.YES
+    assert access({"AWS": "*"}) == Access.YES
+
+
+def test_boundary_limits_key_policy_and_trust_policy_grants_to_a_role_arn() -> None:
+    ev, role = _role_with_boundary(policy_doc(stmt("Allow", "ec2:*", "*")))
+    key = Resource(
+        arn=f"arn:aws:kms:us-east-1:{ACCT1}:key/k1",
+        account_id=ACCT1,
+        policy=policy_doc(stmt("Allow", "kms:*", "*", principal={"AWS": role.arn})),
+        kind="kms",
+    )
+    target = Resource(
+        arn=f"arn:aws:iam::{ACCT1}:role/target",
+        account_id=ACCT1,
+        policy=trust_principal(role.arn),
+        kind="role",
+    )
+    assert ev.access(role, "kms:ScheduleKeyDeletion", key) == Access.NO
+    assert ev.access(role, "sts:AssumeRole", target) == Access.NO
+    assert ev.access(role, "kms:ScheduleKeyDeletion", key, boundary_removed=True) == Access.YES
+    assert ev.access(role, "sts:AssumeRole", target, boundary_removed=True) == Access.YES
+
+
+def test_explicit_deny_naming_a_role_arn_still_applies() -> None:
+    ev, role = _role_with_boundary(
+        policy_doc(stmt("Allow", "*", "*")), policies=[inline_policy("a", stmt("Allow", "*", "*"))]
+    )
+    res = Resource(
+        arn="arn:aws:s3:::bkt/*",
+        account_id=ACCT1,
+        policy=policy_doc(stmt("Deny", "s3:*", "*", principal={"AWS": role.arn})),
+        kind="s3",
+    )
+    assert ev.access(role, "s3:DeleteObject", res) == Access.NO
+
+
 def test_kms_requires_root_delegation() -> None:
     kms_arn = f"arn:aws:kms:us-east-1:{ACCT1}:key/k1"
     id_pol = [inline_policy("kms", stmt("Allow", "kms:*", "*"))]

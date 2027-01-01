@@ -21,6 +21,7 @@ from lastcopy.model import (
     Store,
     Vault,
 )
+from lastcopy.org import OrgMap
 from lastcopy.reach import Foothold, compute_reach, is_synthetic_admin
 
 Speed = Literal["fast", "slow"]
@@ -229,7 +230,7 @@ class _EngineCtx:
         self._capable_cache: dict[
             tuple[Any, ...], tuple[dict[str, Any] | None, dict[_ActorKey, Access]]
         ] = {}
-        self._allow_all_pol_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        self._allow_all_pol_cache: dict[str, dict[str, Any]] = {}
         self._allow_all_eval_cache: dict[
             tuple[Any, ...], tuple[dict[str, Any] | None, dict[_ActorKey, Access]]
         ] = {}
@@ -241,22 +242,22 @@ class _EngineCtx:
             return f"{p.name} ({p.account_id})"
         return p.name
 
-    def _allow_all_policy(self, kind: str, principal_arn: str) -> dict[str, Any]:
-        key = (kind, principal_arn)
-        pol = self._allow_all_pol_cache.get(key)
+    def _allow_all_policy(self, kind: str) -> dict[str, Any]:
+        """The policy an attacker would write. It can name a role session, so no boundary limits it."""
+        pol = self._allow_all_pol_cache.get(kind)
         if pol is None:
             pol = {
                 "Version": "2012-10-17",
                 "Statement": [
                     {
                         "Effect": "Allow",
-                        "Principal": {"AWS": principal_arn},
+                        "Principal": "*",
                         "Action": _GUARD_ALLOW_ACTIONS[kind],
                         "Resource": "*",
                     }
                 ],
             }
-            self._allow_all_pol_cache[key] = pol
+            self._allow_all_pol_cache[kind] = pol
         return pol
 
     def capable(self, action: str, resource: Resource) -> dict[_ActorKey, Access]:
@@ -304,7 +305,7 @@ class _EngineCtx:
         out: dict[_ActorKey, Access] = {}
         ev = self.evaluator
         for akey, (p, elev, ign, den_rem, bnd_rem) in self.actors.items():
-            pol = self._allow_all_policy(resource.kind, p.arn)
+            pol = self._allow_all_policy(resource.kind)
             allow_res = Resource(
                 arn=resource.arn,
                 account_id=resource.account_id,
@@ -1454,6 +1455,8 @@ def analyze(
         else:
             cred_groups[sig].append(cred_arn)
 
+    org_map = OrgMap(snapshot)
+
     # Lazily computed reach & ctx ignoring SCPs for accounts whose management account is missing.
     missing_mgmt_accts: frozenset[str] = frozenset(
         a.account_id
@@ -1743,6 +1746,17 @@ def analyze(
             basis: str | None = None
             if verdict == "survives":
                 basis = "immutable" if survivors else "permissions"
+
+            # Only a lock holds against an administrator of the whole organisation.
+            if basis == "permissions":
+                for aid in sorted(relevant_accounts):
+                    missing_admins = org_map.missing_administrators(aid)
+                    if missing_admins:
+                        notes.append(
+                            f"Not checked, because not in the snapshot: {'; '.join(missing_admins)}. "
+                            f"An administrator there can take over account {aid} through StackSets "
+                            "or IAM Identity Center"
+                        )
 
             # Note if verdict depends on an SCP and the management account is missing.
             missing_rel = sorted(relevant_accounts & missing_mgmt_accts)

@@ -7,11 +7,13 @@ import json
 import os
 from pathlib import Path
 import sys
-import tempfile
 from typing import Any, Callable
 import urllib.parse
 
+from lastcopy import BOTO3_HINT
 from lastcopy.model import SnapshotError, parse_snapshot
+from lastcopy.org import IDENTITY_CENTER, STACKSETS
+from lastcopy.private_file import replace_private
 
 POLICY: dict[str, Any] = {
     "Version": "2012-10-17",
@@ -40,6 +42,8 @@ POLICY: dict[str, Any] = {
                 "kms:ListKeys",
                 "organizations:DescribeOrganization",
                 "organizations:DescribePolicy",
+                "organizations:ListAWSServiceAccessForOrganization",
+                "organizations:ListDelegatedAdministrators",
                 "organizations:ListParents",
                 "organizations:ListPoliciesForTarget",
                 "rds:DescribeDBInstanceAutomatedBackups",
@@ -70,9 +74,7 @@ def _import_boto() -> tuple[Any, Any, tuple[type[Exception], ...]]:
         from botocore.config import Config
         from botocore.exceptions import BotoCoreError, ClientError
     except ImportError as exc:
-        raise CollectionError(
-            "boto3 is required for AWS collection. Install it with: pip install 'lastcopy[aws]'"
-        ) from exc
+        raise CollectionError(BOTO3_HINT) from exc
     return boto3, Config, (ClientError, BotoCoreError)
 
 
@@ -567,6 +569,67 @@ def _collect_organizations(
             f"Organizations SCP collection failed ({_error_code(exc)}); SCPs set to null and results may over-report"
         )
         return org_member, master_id, None
+
+
+def _collect_org_administrators(
+    org: Any,
+    account_id: str,
+    org_member: bool | None,
+    warnings: list[str],
+    error_types: tuple[type[Exception], ...],
+) -> tuple[list[str] | None, dict[str, Any] | None]:
+    """Return (services this account administers for its organisation, organisation settings)."""
+    if org_member is None:
+        return None, None
+    admins: dict[str, list[str]] = {}
+    try:
+        for service in (STACKSETS, IDENTITY_CENTER):
+            for admin in _paginate(
+                org,
+                "list_delegated_administrators",
+                "DelegatedAdministrators",
+                ServicePrincipal=service,
+            ):
+                admins.setdefault(admin["Id"], []).append(service)
+    except (*error_types, NotImplementedError) as exc:
+        if org_member and _is_not_org_administrator(exc):
+            return [], None
+        warnings.append(
+            f"Organizations ListDelegatedAdministrators failed ({_error_code(exc)}); "
+            "takeover of member accounts by delegated administrators is uncertain"
+        )
+        return None, None
+
+    trusted: list[str] | None = None
+    try:
+        trusted = [
+            item["ServicePrincipal"]
+            for item in _paginate(
+                org, "list_aws_service_access_for_organization", "EnabledServicePrincipals"
+            )
+        ]
+    except (*error_types, NotImplementedError) as exc:
+        warnings.append(
+            f"Organizations ListAWSServiceAccessForOrganization failed ({_error_code(exc)}); "
+            "takeover through StackSets may be over-reported"
+        )
+    return admins.get(account_id, []), {"trusted": trusted, "delegated_admins": admins}
+
+
+def _is_not_org_administrator(exc: Exception) -> bool:
+    """True if AWS refused because of what this account is, not because of an IAM policy.
+
+    Only the management account and delegated administrators may list delegated administrators.
+    A missing IAM permission reads "... is not authorized to perform ..." instead, and leaves
+    the question open.
+    """
+    resp = getattr(exc, "response", None)
+    message = (resp.get("Error") or {}).get("Message") if isinstance(resp, dict) else None
+    return (
+        _error_code(exc) == "AccessDeniedException"
+        and isinstance(message, str)
+        and "don't have permissions to access this resource" in message
+    )
 
 
 def _fetch_kms_key_entry(
@@ -1415,9 +1478,16 @@ def collect(
     warnings: list[str] = []
     principals = _collect_iam(get_client("iam", default_region), warnings, error_types)
 
+    org = get_client("organizations", "us-east-1")
     org_member, management_account_id, scps = _collect_organizations(
-        get_client("organizations", "us-east-1"), account_id, warnings, error_types
+        org, account_id, warnings, error_types
     )
+    delegated_admin_for: list[str] | None = []
+    org_services: dict[str, Any] | None = None
+    if org_member is not False or management_account_id is not None:
+        delegated_admin_for, org_services = _collect_org_administrators(
+            org, account_id, org_member, warnings, error_types
+        )
 
     keys: list[dict[str, Any]] = []
     known_keys: dict[tuple[str, str], str] = {}
@@ -1559,6 +1629,8 @@ def collect(
                 "org_member": org_member,
                 "management_account_id": management_account_id,
                 "scps": scps,
+                "delegated_admin_for": delegated_admin_for,
+                "org_services": org_services,
                 "principals": principals,
                 "keys": keys,
                 "vaults": vaults,
@@ -1603,21 +1675,7 @@ def run(args: Any) -> int:
 
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=".lastcopy-", suffix=".tmp", dir=str(out_path.parent)
-    )
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(raw, fh, indent=2)
-            fh.write("\n")
-        os.replace(tmp_name, out_path)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    replace_private(str(out_path), json.dumps(raw, indent=2) + "\n")
 
     for warning in snap.warnings:
         print(f"warning: {warning}", file=sys.stderr)

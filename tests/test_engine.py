@@ -1147,6 +1147,23 @@ def test_permission_flags_boundary_removal_and_deny_removal() -> None:
     assert analyze(snap_cross).stores[0].verdict == "erasable"
 
 
+def test_boundary_limits_bucket_grant_to_role_but_not_key_policy_rewrite() -> None:
+    bnd = policy_doc(stmt("Allow", ["ec2:Describe*", "kms:PutKeyPolicy"], "*"))
+    role = role_dict("app", ACCT1, trust=trust_service("ec2.amazonaws.com"), boundary=bnd)
+    bucket = s3_dict(
+        "bkt", policy=policy_doc(stmt("Allow", "s3:*", "*", principal={"AWS": role["arn"]}))
+    )
+    assert _analyze_one(bucket, principals=[role]).stores[0].verdict == "survives"
+
+    # Rewriting the key policy can name the role's session, which the boundary does not limit.
+    role["policies"] = [inline_policy("k", stmt("Allow", "kms:PutKeyPolicy", "*"))]
+    key = key_dict(
+        "cmk", policy=policy_doc(stmt("Allow", "kms:*", "*", principal={"AWS": f"arn:aws:iam::{ACCT1}:root"}))
+    )
+    encrypted = s3_dict("enc", kms_key_arn=key["arn"])
+    assert _analyze_one(encrypted, principals=[role], keys=[key]).stores[0].verdict == "delayed"
+
+
 def test_dynamodb_pitr_sliding_window_fast_and_slow() -> None:
     u_items = user_dict(
         "item-wiper",
@@ -1290,8 +1307,8 @@ def test_cross_account_vault_policy_grant_is_no() -> None:
     )
     snap = parse_snapshot(
         snapshot_dict(
-            account_dict(ACCT1, principals=[u_db_wiper], vaults=[v], stores=[db]),
-            account_dict(ACCT2, "other", principals=[u_foreign]),
+            account_dict(ACCT1, org_member=False, principals=[u_db_wiper], vaults=[v], stores=[db]),
+            account_dict(ACCT2, "other", org_member=False, principals=[u_foreign]),
         )
     )
     res = analyze(snap)
